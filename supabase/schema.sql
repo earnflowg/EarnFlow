@@ -937,3 +937,344 @@ grant execute on function public.ef_review_withdrawal(uuid, uuid, text, text, te
 
 revoke all on function public.ef_adjust_coins(uuid, uuid, integer, text) from public, anon, authenticated;
 grant execute on function public.ef_adjust_coins(uuid, uuid, integer, text) to service_role;
+
+-- Scratch Cards, Daily Quiz, Daily Missions & Leaderboard Indexes
+alter table public.app_settings
+  add column if not exists daily_scratch_limit integer not null default 3 check (daily_scratch_limit >= 0),
+  add column if not exists scratch_rewards jsonb not null default '[5, 10, 15, 25, 35, 50]'::jsonb,
+  add column if not exists daily_quiz_limit integer not null default 5 check (daily_quiz_limit >= 0),
+  add column if not exists quiz_reward_coins integer not null default 10 check (quiz_reward_coins >= 0),
+  add column if not exists daily_mission_bonus_coins integer not null default 30 check (daily_mission_bonus_coins >= 0);
+
+alter table public.coin_transactions
+  drop constraint if exists coin_transactions_tx_type_check;
+
+alter table public.coin_transactions
+  add constraint coin_transactions_tx_type_check
+  check (
+    tx_type in (
+      'video', 'article', 'spin', 'streak', 'referral',
+      'scratch', 'quiz', 'mission',
+      'withdraw_lock', 'withdraw_paid', 'withdraw_refund', 'admin_adjust'
+    )
+  );
+
+create table if not exists public.scratch_logs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  reward_coins integer not null check (reward_coins >= 0),
+  day_key date not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.quiz_questions (
+  id uuid primary key default gen_random_uuid(),
+  question text not null,
+  options jsonb not null,
+  correct_index integer not null check (correct_index between 0 and 3),
+  category text not null default 'General',
+  reward_coins integer check (reward_coins is null or reward_coins >= 0),
+  is_active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.quiz_attempts (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  question_id uuid not null references public.quiz_questions(id) on delete cascade,
+  selected_index integer not null check (selected_index between 0 and 3),
+  is_correct boolean not null,
+  reward_coins integer not null default 0 check (reward_coins >= 0),
+  day_key date not null,
+  created_at timestamptz not null default now(),
+  unique (user_id, question_id, day_key)
+);
+
+create table if not exists public.daily_mission_claims (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  day_key date not null,
+  bonus_coins integer not null check (bonus_coins >= 0),
+  created_at timestamptz not null default now(),
+  unique (user_id, day_key)
+);
+
+create index if not exists idx_scratch_logs_user_day on public.scratch_logs (user_id, day_key);
+create index if not exists idx_quiz_questions_active_created on public.quiz_questions (is_active, created_at desc);
+create index if not exists idx_quiz_attempts_user_day on public.quiz_attempts (user_id, day_key);
+create index if not exists idx_quiz_attempts_question on public.quiz_attempts (question_id);
+create index if not exists idx_profiles_leaderboard on public.profiles (role, is_banned, lifetime_coins desc);
+
+alter table public.scratch_logs enable row level security;
+alter table public.quiz_questions enable row level security;
+alter table public.quiz_attempts enable row level security;
+alter table public.daily_mission_claims enable row level security;
+
+drop policy if exists "scratch_logs_select_own" on public.scratch_logs;
+create policy "scratch_logs_select_own" on public.scratch_logs
+  for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+drop policy if exists "quiz_questions_deny_client" on public.quiz_questions;
+create policy "quiz_questions_deny_client" on public.quiz_questions
+  for select to anon, authenticated
+  using (false);
+
+drop policy if exists "quiz_attempts_select_own" on public.quiz_attempts;
+create policy "quiz_attempts_select_own" on public.quiz_attempts
+  for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+drop policy if exists "daily_mission_claims_select_own" on public.daily_mission_claims;
+create policy "daily_mission_claims_select_own" on public.daily_mission_claims
+  for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+create or replace function public.ef_scratch_card(p_user_id uuid, p_option_index integer)
+returns jsonb
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_settings public.app_settings%rowtype;
+  v_user public.profiles%rowtype;
+  v_today date := public.ef_ist_day(0);
+  v_scratches_today integer;
+  v_pool jsonb;
+  v_len integer;
+  v_idx integer;
+  v_reward integer;
+  v_scratch_id uuid := gen_random_uuid();
+begin
+  select * into v_settings from public.app_settings where id = 1;
+  select * into v_user from public.profiles where id = p_user_id for update;
+  if not found then
+    return jsonb_build_object('status', 404, 'body', jsonb_build_object('error', 'Account not found.'));
+  end if;
+
+  select count(*)::int into v_scratches_today
+  from public.scratch_logs
+  where user_id = p_user_id and day_key = v_today;
+
+  if v_scratches_today >= v_settings.daily_scratch_limit then
+    return jsonb_build_object('status', 429, 'body', jsonb_build_object('error', format('Daily scratch card limit (%s) reached. Come back tomorrow!', v_settings.daily_scratch_limit)));
+  end if;
+
+  v_pool := case
+    when jsonb_typeof(v_settings.scratch_rewards) = 'array' and jsonb_array_length(v_settings.scratch_rewards) >= 1
+      then v_settings.scratch_rewards
+    else '[5, 10, 15, 25, 35, 50]'::jsonb
+  end;
+  v_len := jsonb_array_length(v_pool);
+  v_idx := ((p_option_index % v_len) + v_len) % v_len;
+  v_reward := greatest(0, coalesce((v_pool ->> v_idx)::int, 0));
+
+  insert into public.scratch_logs (id, user_id, reward_coins, day_key, created_at)
+  values (v_scratch_id, p_user_id, v_reward, v_today, now());
+
+  if v_reward > 0 then
+    update public.profiles
+    set available_coins = available_coins + v_reward,
+        lifetime_coins = lifetime_coins + v_reward
+    where id = p_user_id
+    returning * into v_user;
+
+    insert into public.coin_transactions (id, user_id, tx_type, coins, description, reference_id, created_at)
+    values (
+      gen_random_uuid(),
+      p_user_id,
+      'scratch',
+      v_reward,
+      format('Scratch & Win surprise (+%s coins)', v_reward),
+      v_scratch_id::text,
+      now()
+    );
+  end if;
+
+  return jsonb_build_object(
+    'status', 200,
+    'body', jsonb_build_object(
+      'scratchId', v_scratch_id,
+      'rewardCoins', v_reward,
+      'scratchesRemaining', greatest(0, v_settings.daily_scratch_limit - (v_scratches_today + 1)),
+      'wallet', jsonb_build_object(
+        'available_coins', v_user.available_coins,
+        'locked_coins', v_user.locked_coins,
+        'lifetime_coins', v_user.lifetime_coins
+      )
+    )
+  );
+end;
+$$;
+
+create or replace function public.ef_answer_quiz(p_user_id uuid, p_question_id uuid, p_selected_index integer)
+returns jsonb
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_settings public.app_settings%rowtype;
+  v_user public.profiles%rowtype;
+  v_q public.quiz_questions%rowtype;
+  v_today date := public.ef_ist_day(0);
+  v_used integer;
+  v_correct boolean;
+  v_reward integer;
+  v_attempt_id uuid := gen_random_uuid();
+begin
+  if p_selected_index < 0 or p_selected_index > 3 then
+    return jsonb_build_object('status', 400, 'body', jsonb_build_object('error', 'Choose a valid answer option (0-3).'));
+  end if;
+
+  select * into v_settings from public.app_settings where id = 1;
+  select * into v_user from public.profiles where id = p_user_id for update;
+  if not found then
+    return jsonb_build_object('status', 404, 'body', jsonb_build_object('error', 'Account not found.'));
+  end if;
+
+  select count(*)::int into v_used
+  from public.quiz_attempts
+  where user_id = p_user_id and day_key = v_today;
+
+  if v_used >= v_settings.daily_quiz_limit then
+    return jsonb_build_object('status', 429, 'body', jsonb_build_object('error', format('Daily quiz limit (%s) reached. Come back tomorrow!', v_settings.daily_quiz_limit)));
+  end if;
+
+  if exists (
+    select 1 from public.quiz_attempts
+    where user_id = p_user_id and question_id = p_question_id and day_key = v_today
+  ) then
+    return jsonb_build_object('status', 409, 'body', jsonb_build_object('error', 'You already answered this question today.'));
+  end if;
+
+  select * into v_q from public.quiz_questions where id = p_question_id and is_active = true;
+  if not found then
+    return jsonb_build_object('status', 404, 'body', jsonb_build_object('error', 'Quiz question not found or inactive.'));
+  end if;
+
+  v_correct := (p_selected_index = v_q.correct_index);
+  v_reward := case when v_correct then greatest(0, coalesce(v_q.reward_coins, v_settings.quiz_reward_coins)) else 0 end;
+
+  insert into public.quiz_attempts (id, user_id, question_id, selected_index, is_correct, reward_coins, day_key, created_at)
+  values (v_attempt_id, p_user_id, p_question_id, p_selected_index, v_correct, v_reward, v_today, now());
+
+  if v_reward > 0 then
+    update public.profiles
+    set available_coins = available_coins + v_reward,
+        lifetime_coins = lifetime_coins + v_reward
+    where id = p_user_id
+    returning * into v_user;
+
+    insert into public.coin_transactions (id, user_id, tx_type, coins, description, reference_id, created_at)
+    values (
+      gen_random_uuid(),
+      p_user_id,
+      'quiz',
+      v_reward,
+      format('Daily Quiz correct answer (+%s coins)', v_reward),
+      v_attempt_id::text,
+      now()
+    );
+  end if;
+
+  return jsonb_build_object(
+    'status', 200,
+    'body', jsonb_build_object(
+      'attemptId', v_attempt_id,
+      'isCorrect', v_correct,
+      'correctIndex', v_q.correct_index,
+      'rewardCoins', v_reward,
+      'quizzesRemaining', greatest(0, v_settings.daily_quiz_limit - (v_used + 1)),
+      'wallet', jsonb_build_object(
+        'available_coins', v_user.available_coins,
+        'locked_coins', v_user.locked_coins,
+        'lifetime_coins', v_user.lifetime_coins
+      )
+    )
+  );
+end;
+$$;
+
+create or replace function public.ef_claim_daily_mission(p_user_id uuid)
+returns jsonb
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_settings public.app_settings%rowtype;
+  v_user public.profiles%rowtype;
+  v_today date := public.ef_ist_day(0);
+  v_tasks integer;
+  v_games integer;
+  v_quizzes integer;
+  v_bonus integer;
+  v_claim_id uuid := gen_random_uuid();
+begin
+  select * into v_settings from public.app_settings where id = 1;
+  select * into v_user from public.profiles where id = p_user_id for update;
+  if not found then
+    return jsonb_build_object('status', 404, 'body', jsonb_build_object('error', 'Account not found.'));
+  end if;
+
+  if exists (select 1 from public.daily_mission_claims where user_id = p_user_id and day_key = v_today) then
+    return jsonb_build_object('status', 409, 'body', jsonb_build_object('error', 'Today’s Daily Mission bonus has already been claimed!'));
+  end if;
+
+  select count(*)::int into v_tasks from public.task_completions where user_id = p_user_id and day_key = v_today;
+  select (
+    (select count(*) from public.spin_logs where user_id = p_user_id and day_key = v_today) +
+    (select count(*) from public.scratch_logs where user_id = p_user_id and day_key = v_today)
+  )::int into v_games;
+  select count(*)::int into v_quizzes from public.quiz_attempts where user_id = p_user_id and day_key = v_today;
+
+  if v_tasks < 1 or v_games < 1 or v_quizzes < 1 then
+    return jsonb_build_object('status', 400, 'body', jsonb_build_object('error', 'Complete 1 Video/Article, 1 Spin or Scratch Card, and 1 Quiz first to unlock the Mission Bonus.'));
+  end if;
+
+  v_bonus := greatest(0, v_settings.daily_mission_bonus_coins);
+
+  insert into public.daily_mission_claims (id, user_id, day_key, bonus_coins, created_at)
+  values (v_claim_id, p_user_id, v_today, v_bonus, now());
+
+  if v_bonus > 0 then
+    update public.profiles
+    set available_coins = available_coins + v_bonus,
+        lifetime_coins = lifetime_coins + v_bonus
+    where id = p_user_id
+    returning * into v_user;
+
+    insert into public.coin_transactions (id, user_id, tx_type, coins, description, reference_id, created_at)
+    values (
+      gen_random_uuid(),
+      p_user_id,
+      'mission',
+      v_bonus,
+      format('Daily Mission 3/3 completed (+%s bonus coins)', v_bonus),
+      v_claim_id::text,
+      now()
+    );
+  end if;
+
+  return jsonb_build_object(
+    'status', 200,
+    'body', jsonb_build_object(
+      'claimId', v_claim_id,
+      'bonusCoins', v_bonus,
+      'wallet', jsonb_build_object(
+        'available_coins', v_user.available_coins,
+        'locked_coins', v_user.locked_coins,
+        'lifetime_coins', v_user.lifetime_coins
+      )
+    )
+  );
+end;
+$$;
+
+revoke all on function public.ef_scratch_card(uuid, integer) from public, anon, authenticated;
+grant execute on function public.ef_scratch_card(uuid, integer) to service_role;
+
+revoke all on function public.ef_answer_quiz(uuid, uuid, integer) from public, anon, authenticated;
+grant execute on function public.ef_answer_quiz(uuid, uuid, integer) to service_role;
+
+revoke all on function public.ef_claim_daily_mission(uuid) from public, anon, authenticated;
+grant execute on function public.ef_claim_daily_mission(uuid) to service_role;
