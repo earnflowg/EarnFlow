@@ -442,7 +442,8 @@ export default function App() {
 
         <footer className="footer">
           <span>
-            © {new Date().getFullYear()} {config.siteName} • {isAdmin ? 'Admin Control Console' : 'Manual UPI Verification'}
+            © {new Date().getFullYear()} {config.siteName}
+            {isAdmin ? ' • Admin Control Console' : ''}
           </span>
           {!isAdmin && (
             <div className="footer-links">
