@@ -33,12 +33,7 @@ export default function AuthView({ config, onSuccess }) {
       setMode('register');
     }
     const path = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
-    if (
-      path === 'admin' ||
-      path === 'owner' ||
-      params.get('owner') === '1' ||
-      window.location.hash === '#owner-admin'
-    ) {
+    if (path === 'tuntun') {
       setOwnerOpen(true);
     }
   }, []);
@@ -292,7 +287,7 @@ export default function AuthView({ config, onSuccess }) {
                 onClick={() => {
                   setOwnerOpen(false);
                   setError('');
-                  if (window.location.pathname !== '/' || window.location.search.includes('owner=') || window.location.hash === '#owner-admin') {
+                  if (window.location.pathname !== '/') {
                     window.history?.replaceState?.({}, '', '/');
                   }
                 }}
