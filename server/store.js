@@ -15,6 +15,7 @@ import {
 let cachedAdminClient = null;
 let cachedAdminSignature = '';
 let adminBootstrapPromise = null;
+let adminBootstrapDoneSig = '';
 
 export function getSupabaseUrl() {
   return (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
@@ -160,13 +161,53 @@ export async function recordSecurityEvent(eventType, { userId = null, ip = '', d
 }
 
 export async function ensureSupabaseAdminAccount() {
-  if (!isSupabaseStoreEnabled()) return;
+  const adminEmailSet = getAdminEmailSet();
+  const adminEmails = Array.from(adminEmailSet);
+  const explicitPwd = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
+  const defaultPwd = explicitPwd || 'Admin@12345';
+  const targetSig = `${isSupabaseStoreEnabled() ? 'supa' : 'sqlite'}|${adminEmails.join(',')}|${explicitPwd ? 'set' : 'default'}`;
+
+  if (adminBootstrapDoneSig === targetSig) return;
   if (adminBootstrapPromise) return adminBootstrapPromise;
+
+  if (!isSupabaseStoreEnabled()) {
+    adminBootstrapPromise = (async () => {
+      try {
+        for (const adminEmail of adminEmails) {
+          const existing = db.prepare('SELECT id, role FROM users WHERE lower(email) = ?').get(adminEmail);
+          if (existing) {
+            if (existing.role !== 'admin') {
+              db.prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(existing.id);
+            }
+            if (explicitPwd) {
+              db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(explicitPwd), existing.id);
+            }
+          } else {
+            db.prepare(`
+              INSERT INTO users (id, email, password_hash, full_name, auth_provider, role, available_coins, locked_coins, lifetime_coins, referral_code, created_at)
+              VALUES (?, ?, ?, 'Platform Admin', 'local', 'admin', 0, 0, 0, ?, ?)
+            `).run(crypto.randomUUID(), adminEmail, hashPassword(defaultPwd), generateReferralCode(), new Date().toISOString());
+          }
+        }
+        const existingAdmins = db.prepare("SELECT id, email FROM users WHERE role = 'admin'").all();
+        for (const adm of existingAdmins) {
+          if (!adminEmailSet.has(String(adm.email || '').toLowerCase())) {
+            db.prepare("UPDATE users SET role = 'user' WHERE id = ?").run(adm.id);
+          }
+        }
+        adminBootstrapDoneSig = targetSig;
+      } catch {
+        adminBootstrapDoneSig = '';
+      }
+    })().finally(() => {
+      adminBootstrapPromise = null;
+    });
+    return adminBootstrapPromise;
+  }
 
   adminBootstrapPromise = (async () => {
     try {
       const supa = getSupabaseAdmin();
-      const adminEmails = Array.from(getAdminEmailSet());
       for (const adminEmail of adminEmails) {
         const { data: existingProfile } = await supa
           .from('profiles')
@@ -178,41 +219,58 @@ export async function ensureSupabaseAdminAccount() {
           if (existingProfile.role !== 'admin') {
             await supa.from('profiles').update({ role: 'admin' }).eq('id', existingProfile.id);
           }
+          if (explicitPwd) {
+            await supa.auth.admin.updateUserById(existingProfile.id, {
+              password: explicitPwd,
+              email_confirm: true
+            });
+          }
           continue;
         }
 
-        if (adminEmail === 'admin@earnflow.local') {
-          const defaultPwd = (process.env.ADMIN_INITIAL_PASSWORD || 'Admin@12345').trim();
-          const { data: createdAuth, error: createErr } = await supa.auth.admin.createUser({
-            email: adminEmail,
-            password: defaultPwd,
-            email_confirm: true,
-            user_metadata: { full_name: 'Platform Admin' }
-          });
+        const { data: createdAuth, error: createErr } = await supa.auth.admin.createUser({
+          email: adminEmail,
+          password: defaultPwd,
+          email_confirm: true,
+          user_metadata: { full_name: 'Platform Admin' }
+        });
 
-          let targetId = createdAuth?.user?.id || null;
-          if (!targetId && createErr) {
-            const { data: listData } = await supa.auth.admin.listUsers({ page: 1, perPage: 200 });
-            const matched = listData?.users?.find((u) => u.email?.toLowerCase() === adminEmail);
-            targetId = matched?.id || null;
-          }
-          if (targetId) {
-            await supa.from('profiles').upsert(
-              {
-                id: targetId,
-                email: adminEmail,
-                full_name: 'Platform Admin',
-                role: 'admin',
-                auth_provider: 'local',
-                referral_code: 'EFADMIN1'
-              },
-              { onConflict: 'id' }
-            );
+        let targetId = createdAuth?.user?.id || null;
+        if (!targetId && createErr) {
+          const { data: listData } = await supa.auth.admin.listUsers({ page: 1, perPage: 200 });
+          const matched = listData?.users?.find((u) => u.email?.toLowerCase() === adminEmail);
+          targetId = matched?.id || null;
+          if (targetId && explicitPwd) {
+            await supa.auth.admin.updateUserById(targetId, {
+              password: explicitPwd,
+              email_confirm: true
+            });
           }
         }
+        if (targetId) {
+          await supa.from('profiles').upsert(
+            {
+              id: targetId,
+              email: adminEmail,
+              full_name: 'Platform Admin',
+              role: 'admin',
+              auth_provider: adminEmail === 'admin@earnflow.local' ? 'local' : 'email',
+              referral_code: adminEmail === 'admin@earnflow.local' ? 'EFADMIN1' : generateReferralCode()
+            },
+            { onConflict: 'id' }
+          );
+        }
       }
+
+      const { data: currentAdmins } = await supa.from('profiles').select('id, email').eq('role', 'admin');
+      for (const adm of currentAdmins || []) {
+        if (!adminEmailSet.has(String(adm.email || '').toLowerCase())) {
+          await supa.from('profiles').update({ role: 'user' }).eq('id', adm.id);
+        }
+      }
+      adminBootstrapDoneSig = targetSig;
     } catch {
-      // Allow server startup even if transient network error occurs
+      adminBootstrapDoneSig = '';
     }
   })().finally(() => {
     adminBootstrapPromise = null;
