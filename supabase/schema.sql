@@ -68,6 +68,7 @@ create table if not exists public.articles (
   content text not null,
   read_seconds integer not null default 12 check (read_seconds >= 5),
   reward_coins integer check (reward_coins is null or reward_coins >= 0),
+  external_url text,
   is_active boolean not null default true,
   created_at timestamptz not null default now()
 );
