@@ -1,4 +1,5 @@
-export default function LegalPages({ page, siteName, coinsPerRupee, minWithdrawalInr }) {
+export default function LegalPages({ page, siteName, coinsPerRupee, minWithdrawalInr, supportEmail }) {
+  const contactEmail = supportEmail || 'support@earnflow-app.example';
   if (page === 'about') {
     return (
       <div className="card">
@@ -16,12 +17,27 @@ export default function LegalPages({ page, siteName, coinsPerRupee, minWithdrawa
   if (page === 'privacy') {
     return (
       <div className="card">
-        <h2>Privacy Policy</h2>
-        <p className="muted" style={{ lineHeight: 1.7 }}>
-          We collect only the account information needed to authenticate your session (such as your name and email via Google Sign-In), track legitimate task completions, and process requested withdrawals.
+        <h2>Privacy Policy — {siteName}</h2>
+        <p className="muted" style={{ fontSize: '0.84rem', marginTop: -4 }}>
+          Last updated: December 31, 2026
         </p>
         <p className="muted" style={{ lineHeight: 1.7 }}>
-          Cookies and local storage are used strictly for session security and user preferences. When display advertising (such as Google AdSense) is enabled on informational article pages, third-party vendors may use cookies to serve relevant ads in accordance with Google&apos;s Privacy &amp; Terms. Users are never rewarded or asked to click on advertisements.
+          {siteName} respects your privacy. When you register or sign in (including via Google Sign-In and Supabase Authentication), we collect only the basic account details required to identify your profile (such as your name and email address), track verified content engagement, enforce one-account-per-device anti-fraud protection, and process manual withdrawal requests.
+        </p>
+        <h3 style={{ marginTop: 16 }}>Cookies, Local Storage &amp; Advertising (Google AdSense)</h3>
+        <p className="muted" style={{ lineHeight: 1.7 }}>
+          Essential browser local storage and session tokens are used to keep you securely signed in and bind a device identifier against duplicate accounts. When Google AdSense or other third-party display ads are shown on informational article pages, third-party vendors (including Google) may use cookies to serve ads based on your prior visits to this website or other websites.
+        </p>
+        <p className="muted" style={{ lineHeight: 1.7 }}>
+          Google&apos;s use of advertising cookies enables it and its partners to serve relevant ads. Users may opt out of personalized advertising by visiting{' '}
+          <a href="https://myadcenter.google.com/" target="_blank" rel="noreferrer">Google My Ad Center</a>{' '}
+          or{' '}
+          <a href="https://www.aboutads.info/choices/" target="_blank" rel="noreferrer">aboutads.info</a>.
+          Users are never rewarded, paid, or incentivized to click or view advertisements.
+        </p>
+        <h3 style={{ marginTop: 16 }}>Data Security &amp; Retention</h3>
+        <p className="muted" style={{ lineHeight: 1.7 }}>
+          Your account records, coin ledger, and submitted UPI/bank payout details are used solely to operate {siteName} and verify payouts. We do not sell your personal information to third parties. To request account support or data deletion, contact us at <strong>{contactEmail}</strong>.
         </p>
       </div>
     );
@@ -45,7 +61,7 @@ export default function LegalPages({ page, siteName, coinsPerRupee, minWithdrawa
     <div className="card">
       <h2>Contact Us</h2>
       <p className="muted" style={{ lineHeight: 1.7 }}>
-        For payout questions, account support, or partnership inquiries regarding {siteName}, reach out to our support team at <strong>support@earnflow.local</strong> (update this contact email in Admin / code before launching).
+        For payout questions, account verification help, or partnership inquiries regarding {siteName}, please contact our support team at <strong>{contactEmail}</strong>.
       </p>
     </div>
   );
