@@ -10,9 +10,11 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
   const [settings, setSettings] = useState(null);
   const [segmentsInput, setSegmentsInput] = useState('');
   const [streakInput, setStreakInput] = useState('');
+  const [scratchInput, setScratchInput] = useState('');
   const [withdrawals, setWithdrawals] = useState([]);
   const [videos, setVideos] = useState([]);
   const [articles, setArticles] = useState([]);
+  const [quizzes, setQuizzes] = useState([]);
   const [users, setUsers] = useState([]);
   const [securityLogs, setSecurityLogs] = useState([]);
   const [utrInputs, setUtrInputs] = useState({});
@@ -34,15 +36,26 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
     read_seconds: 12,
     reward_coins: ''
   });
+  const [newQuiz, setNewQuiz] = useState({
+    question: '',
+    option0: '',
+    option1: '',
+    option2: '',
+    option3: '',
+    correct_index: 0,
+    category: 'General',
+    reward_coins: ''
+  });
 
   async function loadAll() {
     try {
-      const [ov, st, wr, vd, ar, us, sl] = await Promise.all([
+      const [ov, st, wr, vd, ar, qz, us, sl] = await Promise.all([
         apiRequest('/admin/overview'),
         apiRequest('/admin/settings'),
         apiRequest('/admin/withdrawals'),
         apiRequest('/admin/videos'),
         apiRequest('/admin/articles'),
+        apiRequest('/admin/quizzes'),
         apiRequest('/admin/users'),
         apiRequest('/admin/security-logs')
       ]);
@@ -50,9 +63,11 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
       setSettings(st.settings);
       setSegmentsInput(st.settings.spin_segments.join(', '));
       setStreakInput((st.settings.streak_rewards || [10, 15, 25, 35, 50, 75, 150]).join(', '));
+      setScratchInput((st.settings.scratch_rewards || [5, 10, 15, 25, 35, 50]).join(', '));
       setWithdrawals(wr.requests);
       setVideos(vd.items);
       setArticles(ar.items);
+      setQuizzes(qz.items || []);
       setUsers(us.users);
       setSecurityLogs(sl.logs || []);
     } catch (err) {
@@ -93,17 +108,34 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
         return;
       }
 
+      const rawScratch = scratchInput
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const parsedScratch = rawScratch.map((s) => Math.floor(Number(s)));
+
+      if (
+        parsedScratch.length < 1 ||
+        parsedScratch.length > 12 ||
+        parsedScratch.some((n) => !Number.isFinite(n) || n < 0)
+      ) {
+        notify('Scratch Rewards must contain 1 to 12 non-negative coin values.', true);
+        return;
+      }
+
       const res = await apiRequest('/admin/settings', {
         method: 'PUT',
         body: JSON.stringify({
           ...settings,
           spin_segments: parsedSegments,
-          streak_rewards: parsedStreak
+          streak_rewards: parsedStreak,
+          scratch_rewards: parsedScratch
         })
       });
       setSettings(res.settings);
       setSegmentsInput(res.settings.spin_segments.join(', '));
       setStreakInput(res.settings.streak_rewards.join(', '));
+      setScratchInput((res.settings.scratch_rewards || [5, 10, 15, 25, 35, 50]).join(', '));
       notify('Platform rules, streak & security settings updated!');
       onSettingsUpdated();
     } catch (err) {
@@ -218,6 +250,62 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
     }
   }
 
+  async function createQuiz(e) {
+    e.preventDefault();
+    try {
+      await apiRequest('/admin/quizzes', {
+        method: 'POST',
+        body: JSON.stringify({
+          question: newQuiz.question,
+          options: [newQuiz.option0, newQuiz.option1, newQuiz.option2, newQuiz.option3],
+          correct_index: Number(newQuiz.correct_index),
+          category: newQuiz.category,
+          reward_coins: newQuiz.reward_coins
+        })
+      });
+      setNewQuiz({
+        question: '',
+        option0: '',
+        option1: '',
+        option2: '',
+        option3: '',
+        correct_index: 0,
+        category: 'General',
+        reward_coins: ''
+      });
+      notify('Quiz question added!');
+      await loadAll();
+      onSettingsUpdated();
+    } catch (err) {
+      notify(err.message, true);
+    }
+  }
+
+  async function toggleQuiz(item) {
+    try {
+      await apiRequest(`/admin/quizzes/${item.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ is_active: !item.is_active })
+      });
+      notify(item.is_active ? 'Quiz paused.' : 'Quiz activated.');
+      await loadAll();
+      onSettingsUpdated();
+    } catch (err) {
+      notify(err.message, true);
+    }
+  }
+
+  async function deleteQuiz(id) {
+    try {
+      await apiRequest(`/admin/quizzes/${id}`, { method: 'DELETE' });
+      notify('Quiz deleted.');
+      await loadAll();
+      onSettingsUpdated();
+    } catch (err) {
+      notify(err.message, true);
+    }
+  }
+
   async function toggleBan(user) {
     try {
       await apiRequest(`/admin/users/${user.id}/status`, {
@@ -284,6 +372,7 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
           ['settings', 'Rules, Streak & Security'],
           ['videos', 'Manage Videos'],
           ['articles', 'Manage Articles'],
+          ['quizzes', 'Manage Quizzes'],
           ['users', 'Users & Security Audit']
         ].map(([id, label]) => (
           <button
@@ -494,6 +583,54 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
                 onChange={(e) => setSettings({ ...settings, referee_bonus_coins: Number(e.target.value) })}
               />
             </div>
+            <div className="field">
+              <label>Daily Scratch Card Limit</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                value={settings.daily_scratch_limit ?? 3}
+                onChange={(e) => setSettings({ ...settings, daily_scratch_limit: Number(e.target.value) })}
+              />
+            </div>
+            <div className="field">
+              <label>Scratch Card Rewards (comma-separated coins)</label>
+              <input
+                className="input"
+                value={scratchInput}
+                onChange={(e) => setScratchInput(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label>Daily Quiz Limit</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                value={settings.daily_quiz_limit ?? 5}
+                onChange={(e) => setSettings({ ...settings, daily_quiz_limit: Number(e.target.value) })}
+              />
+            </div>
+            <div className="field">
+              <label>Default Quiz Reward (Coins)</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                value={settings.quiz_reward_coins ?? 10}
+                onChange={(e) => setSettings({ ...settings, quiz_reward_coins: Number(e.target.value) })}
+              />
+            </div>
+            <div className="field">
+              <label>Daily Mission 3/3 Bonus Coins</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                value={settings.daily_mission_bonus_coins ?? 30}
+                onChange={(e) => setSettings({ ...settings, daily_mission_bonus_coins: Number(e.target.value) })}
+              />
+            </div>
             <div className="field" style={{ justifyContent: 'center' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
                 <input
@@ -635,6 +772,80 @@ export default function AdminView({ activeTab, onTabChange, onSettingsUpdated, n
                       {a.is_active ? 'Active' : 'Paused'}
                     </button>
                     <button className="btn btn-danger" onClick={() => deleteArticle(a.id)}>
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'quizzes' && (
+        <div className="grid-2">
+          <form className="card" onSubmit={createQuiz}>
+            <h3>Add New Quiz Question</h3>
+            <div className="field">
+              <label>Question</label>
+              <textarea className="input" rows={2} value={newQuiz.question} onChange={(e) => setNewQuiz({ ...newQuiz, question: e.target.value })} required />
+            </div>
+            <div className="grid-2">
+              <div className="field">
+                <label>Option A</label>
+                <input className="input" value={newQuiz.option0} onChange={(e) => setNewQuiz({ ...newQuiz, option0: e.target.value })} required />
+              </div>
+              <div className="field">
+                <label>Option B</label>
+                <input className="input" value={newQuiz.option1} onChange={(e) => setNewQuiz({ ...newQuiz, option1: e.target.value })} required />
+              </div>
+              <div className="field">
+                <label>Option C</label>
+                <input className="input" value={newQuiz.option2} onChange={(e) => setNewQuiz({ ...newQuiz, option2: e.target.value })} required />
+              </div>
+              <div className="field">
+                <label>Option D</label>
+                <input className="input" value={newQuiz.option3} onChange={(e) => setNewQuiz({ ...newQuiz, option3: e.target.value })} required />
+              </div>
+            </div>
+            <div className="grid-3">
+              <div className="field">
+                <label>Correct Option</label>
+                <select className="input" value={newQuiz.correct_index} onChange={(e) => setNewQuiz({ ...newQuiz, correct_index: Number(e.target.value) })}>
+                  <option value={0}>Option A</option>
+                  <option value={1}>Option B</option>
+                  <option value={2}>Option C</option>
+                  <option value={3}>Option D</option>
+                </select>
+              </div>
+              <div className="field">
+                <label>Category</label>
+                <input className="input" value={newQuiz.category} onChange={(e) => setNewQuiz({ ...newQuiz, category: e.target.value })} />
+              </div>
+              <div className="field">
+                <label>Custom Coins</label>
+                <input className="input" type="number" min={0} placeholder="Default" value={newQuiz.reward_coins} onChange={(e) => setNewQuiz({ ...newQuiz, reward_coins: e.target.value })} />
+              </div>
+            </div>
+            <button className="btn btn-primary" type="submit"><Plus size={16} /> Add Quiz Question</button>
+          </form>
+
+          <div className="card">
+            <h3>Existing Quiz Questions ({quizzes.length})</h3>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {quizzes.map((q) => (
+                <div key={q.id} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <strong>{q.question}</strong>
+                    <div className="muted" style={{ fontSize: '0.8rem', marginTop: 3 }}>
+                      {q.category} • Answer: {String.fromCharCode(65 + Number(q.correct_index || 0))} • {q.reward_coins ?? settings.quiz_reward_coins ?? 10} coins
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                    <button className="btn btn-secondary" onClick={() => toggleQuiz(q)}>
+                      {q.is_active ? 'Active' : 'Paused'}
+                    </button>
+                    <button className="btn btn-danger" onClick={() => deleteQuiz(q.id)}>
                       <Trash2 size={15} />
                     </button>
                   </div>

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, ShieldCheck, Users } from 'lucide-react';
+import { Check, Copy, MessageCircle, ShieldCheck, Users } from 'lucide-react';
 import { apiRequest } from '../api.js';
 
 export default function ReferralCard({ referral, onApplied, notify }) {
@@ -10,6 +10,9 @@ export default function ReferralCard({ referral, onApplied, notify }) {
   if (!referral?.enabled) return null;
 
   const inviteUrl = `${window.location.origin}?ref=${referral.referralCode}`;
+  const whatsappShareUrl = `https://wa.me/?text=${encodeURIComponent(
+    `Earn coins daily on EarnFlow by watching videos, reading guides, playing quizzes & scratch cards! Join with my link to unlock +${referral.refereeBonusCoins} welcome bonus coins: ${inviteUrl}`
+  )}`;
 
   async function copyInvite() {
     try {
@@ -77,6 +80,15 @@ export default function ReferralCard({ referral, onApplied, notify }) {
           {copied ? <Check size={16} /> : <Copy size={16} />}
           {copied ? 'Copied Link!' : 'Copy Invite Link'}
         </button>
+        <a
+          href={whatsappShareUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="btn btn-whatsapp"
+        >
+          <MessageCircle size={16} />
+          Share on WhatsApp
+        </a>
         <span className="badge">
           Invited: {referral.totalInvited} • Rewarded: {referral.totalRewarded} (+{referral.totalEarnedCoins} coins)
         </span>
