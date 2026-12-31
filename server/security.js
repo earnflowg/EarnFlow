@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { db } from './db.js';
+import { recordSecurityEvent } from './store.js';
 
 export function extractClientIp(req) {
   const fwd = req.headers['x-forwarded-for'];
@@ -24,15 +24,12 @@ export function normalizeUpiAndMobile(destination) {
   };
 }
 
-export function logSecurityEvent(eventType, { userId = null, ip = '', deviceHash = '', detail = '' } = {}) {
-  try {
-    db.prepare(`
-      INSERT INTO security_logs (id, event_type, user_id, ip_address, device_hash, detail, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(crypto.randomUUID(), eventType, userId, ip || '', deviceHash || '', detail || '', new Date().toISOString());
-  } catch {
-    // Never break request flow if logging fails
-  }
+export function logSecurityEvent(eventType, details = {}) {
+  return recordSecurityEvent(eventType, details);
+}
+
+export function asyncHandler(fn) {
+  return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
 export function securityHeaders(_req, res, next) {
@@ -63,7 +60,7 @@ export function createRateLimiter({ windowMs, max, message }) {
     }
 
     if (entry.count >= max) {
-      logSecurityEvent('rate_limit_blocked', {
+      void logSecurityEvent('rate_limit_blocked', {
         ip: extractClientIp(req),
         deviceHash: extractDeviceHash(req),
         detail: `${req.method} ${req.originalUrl}`

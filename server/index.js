@@ -6,6 +6,7 @@ import express from 'express';
 import cors from 'cors';
 
 import { createRateLimiter, securityHeaders } from './security.js';
+import { ensureSupabaseAdminAccount, isSupabaseStoreEnabled } from './store.js';
 import authRoutes from './routes/auth.js';
 import earnRoutes from './routes/earn.js';
 import walletRoutes from './routes/wallet.js';
@@ -45,7 +46,12 @@ app.use(
 );
 
 app.get('/api/v1/health', (_req, res) => {
-  res.json({ ok: true, service: 'earnflow-api', timestamp: new Date().toISOString() });
+  res.json({
+    ok: true,
+    service: 'earnflow-api',
+    storage: isSupabaseStoreEnabled() ? 'supabase-postgres' : 'sqlite',
+    timestamp: new Date().toISOString()
+  });
 });
 
 app.use('/api/v1/auth', authRoutes);
@@ -61,6 +67,13 @@ if (fs.existsSync(DIST_DIR)) {
   });
 }
 
+app.use((err, _req, res, _next) => {
+  const status = err?.status || 500;
+  res.status(status).json({ error: err?.message || 'Unexpected server error.' });
+});
+
+void ensureSupabaseAdminAccount();
+
 app.listen(PORT, () => {
-  console.log(`EarnFlow API server running at http://localhost:${PORT}`);
+  console.log(`EarnFlow API server running at http://localhost:${PORT} (${isSupabaseStoreEnabled() ? 'supabase-postgres' : 'sqlite'})`);
 });
