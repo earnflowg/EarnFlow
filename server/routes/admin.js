@@ -3,15 +3,19 @@ import { requireAdmin, requireAuth } from '../auth.js';
 import {
   adjustAdminUserCoins,
   createAdminMedia,
+  createAdminQuiz,
   deleteAdminMedia,
+  deleteAdminQuiz,
   getAdminOverview,
   getSettings,
   listAdminMedia,
+  listAdminQuizzes,
   listAdminUsers,
   listAdminWithdrawals,
   listSecurityLogs,
   reviewWithdrawal,
   updateAdminMedia,
+  updateAdminQuiz,
   updateAdminUserFields,
   updateSettings
 } from '../store.js';
@@ -73,6 +77,18 @@ router.put(
       streakRewards = parsed;
     }
 
+    let scratchRewards = current.scratch_rewards;
+    if (body.scratch_rewards !== undefined) {
+      if (!Array.isArray(body.scratch_rewards) || body.scratch_rewards.length < 1 || body.scratch_rewards.length > 12) {
+        return res.status(400).json({ error: 'Scratch rewards must contain between 1 and 12 numbers.' });
+      }
+      const parsed = body.scratch_rewards.map((v) => Math.floor(Number(v)));
+      if (parsed.some((v) => !Number.isFinite(v) || v < 0)) {
+        return res.status(400).json({ error: 'Each scratch reward must be a non-negative number.' });
+      }
+      scratchRewards = parsed;
+    }
+
     const next = {
       site_name: siteName,
       coins_per_rupee: positiveInt(body.coins_per_rupee, current.coins_per_rupee, 1),
@@ -91,6 +107,11 @@ router.put(
       referrer_bonus_coins: positiveInt(body.referrer_bonus_coins, current.referrer_bonus_coins, 0),
       referee_bonus_coins: positiveInt(body.referee_bonus_coins, current.referee_bonus_coins, 0),
       strict_device_binding: typeof body.strict_device_binding === 'boolean' ? body.strict_device_binding : current.strict_device_binding,
+      daily_scratch_limit: positiveInt(body.daily_scratch_limit, current.daily_scratch_limit, 0),
+      scratch_rewards: scratchRewards,
+      daily_quiz_limit: positiveInt(body.daily_quiz_limit, current.daily_quiz_limit, 0),
+      quiz_reward_coins: positiveInt(body.quiz_reward_coins, current.quiz_reward_coins, 0),
+      daily_mission_bonus_coins: positiveInt(body.daily_mission_bonus_coins, current.daily_mission_bonus_coins, 0),
       updated_at: new Date().toISOString()
     };
 
@@ -312,6 +333,73 @@ router.get(
   '/security-logs',
   asyncHandler(async (_req, res) => {
     res.json({ logs: await listSecurityLogs() });
+  })
+);
+
+router.get(
+  '/quizzes',
+  asyncHandler(async (_req, res) => {
+    res.json({ items: await listAdminQuizzes() });
+  })
+);
+
+router.post(
+  '/quizzes',
+  asyncHandler(async (req, res) => {
+    const { question, options, correct_index, category, reward_coins } = req.body || {};
+    const cleanQ = typeof question === 'string' ? question.trim() : '';
+    const cleanOpts = Array.isArray(options) ? options.map((o) => String(o || '').trim()).filter(Boolean) : [];
+    const ansIdx = Math.floor(Number(correct_index));
+    if (!cleanQ || cleanOpts.length !== 4 || !Number.isInteger(ansIdx) || ansIdx < 0 || ansIdx > 3) {
+      return res.status(400).json({ error: 'Question, 4 non-empty options, and correct_index (0-3) are required.' });
+    }
+    const item = await createAdminQuiz({
+      question: cleanQ,
+      options: cleanOpts,
+      correct_index: ansIdx,
+      category: (category || 'General').trim(),
+      reward_coins: reward_coins === '' || reward_coins == null ? null : Math.max(0, Math.floor(Number(reward_coins)))
+    });
+    return res.status(201).json({ item });
+  })
+);
+
+router.put(
+  '/quizzes/:id',
+  asyncHandler(async (req, res) => {
+    const { question, options, correct_index, category, reward_coins, is_active } = req.body || {};
+    let cleanOpts;
+    if (options !== undefined) {
+      cleanOpts = Array.isArray(options) ? options.map((o) => String(o || '').trim()).filter(Boolean) : [];
+      if (cleanOpts.length !== 4) {
+        return res.status(400).json({ error: 'Quiz options must have 4 non-empty choices.' });
+      }
+    }
+    let ansIdx;
+    if (correct_index !== undefined) {
+      ansIdx = Math.floor(Number(correct_index));
+      if (!Number.isInteger(ansIdx) || ansIdx < 0 || ansIdx > 3) {
+        return res.status(400).json({ error: 'correct_index must be 0, 1, 2, or 3.' });
+      }
+    }
+    const item = await updateAdminQuiz(req.params.id, {
+      question: typeof question === 'string' && question.trim() ? question.trim() : undefined,
+      options: cleanOpts,
+      correct_index: ansIdx,
+      category: typeof category === 'string' && category.trim() ? category.trim() : undefined,
+      reward_coins: reward_coins === '' ? null : reward_coins != null ? Math.max(0, Math.floor(Number(reward_coins))) : undefined,
+      is_active: typeof is_active === 'boolean' ? is_active : undefined
+    });
+    if (!item) return res.status(404).json({ error: 'Quiz question not found.' });
+    return res.json({ item });
+  })
+);
+
+router.delete(
+  '/quizzes/:id',
+  asyncHandler(async (req, res) => {
+    await deleteAdminQuiz(req.params.id);
+    res.json({ deleted: true });
   })
 );
 

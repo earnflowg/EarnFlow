@@ -1,10 +1,13 @@
 import express from 'express';
 import { requireAuth } from '../auth.js';
 import {
+  answerDailyQuiz,
   applyReferralCode,
+  claimDailyMission,
   claimDailyStreak,
   completeTimedTask,
   getEarnOverview,
+  playScratchCard,
   playSpinWheel,
   startTimedTask
 } from '../store.js';
@@ -105,6 +108,38 @@ router.post(
   '/spin',
   asyncHandler(async (req, res) => {
     const result = await playSpinWheel(req.user.id);
+    res.status(result.status).json(result.body);
+  })
+);
+
+router.post(
+  '/scratch',
+  asyncHandler(async (req, res) => {
+    const result = await playScratchCard(req.user.id);
+    res.status(result.status).json(result.body);
+  })
+);
+
+router.post(
+  '/quiz/answer',
+  asyncHandler(async (req, res) => {
+    const { questionId, selectedIndex } = req.body || {};
+    if (!questionId) {
+      return res.status(400).json({ error: 'Quiz questionId is required.' });
+    }
+    const result = await answerDailyQuiz({
+      userId: req.user.id,
+      questionId,
+      selectedIndex
+    });
+    res.status(result.status).json(result.body);
+  })
+);
+
+router.post(
+  '/missions/claim',
+  asyncHandler(async (req, res) => {
+    const result = await claimDailyMission(req.user.id);
     res.status(result.status).json(result.body);
   })
 );
