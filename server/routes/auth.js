@@ -1,6 +1,4 @@
-import crypto from 'node:crypto';
 import express from 'express';
-import { db, generateReferralCode, getSettings, hashPassword, sanitizeUser, verifyPassword, withTransaction } from '../db.js';
 import {
   assertDeviceBindingAllowed,
   createSessionToken,
@@ -13,6 +11,17 @@ import {
   verifySupabaseAccessToken
 } from '../auth.js';
 import {
+  ensureSupabaseAdminAccount,
+  getOrCreateDemoUser,
+  getSettings,
+  getUserById,
+  isSupabaseStoreEnabled,
+  registerEmailAccount,
+  verifyUserCredentials
+} from '../store.js';
+import { sanitizeUser } from '../db.js';
+import {
+  asyncHandler,
   createRateLimiter,
   extractClientIp,
   extractDeviceHash,
@@ -32,106 +41,133 @@ const ownerPinLimiter = createRateLimiter({
   message: 'Admin login temporarily locked due to repeated invalid attempts.'
 });
 
-router.get('/config', (_req, res) => {
-  const settings = getSettings();
-  res.json({
-    siteName: settings.site_name,
-    coinsPerRupee: settings.coins_per_rupee,
-    minWithdrawalInr: settings.min_withdrawal_inr,
-    supportEmail: (process.env.SUPPORT_EMAIL || 'support@earnflow-app.example').trim(),
-    supabaseEnabled: isSupabaseConfigured(),
-    supabaseUrl: getSupabaseUrl(),
-    supabaseKey: getSupabasePublishableKey(),
-    demoAuthEnabled: process.env.ENABLE_DEMO_AUTH !== 'false',
-    demoAdminEnabled: process.env.ENABLE_DEMO_ADMIN === 'true'
-  });
-});
+router.get(
+  '/config',
+  asyncHandler(async (_req, res) => {
+    const settings = await getSettings();
+    res.json({
+      siteName: settings.site_name,
+      coinsPerRupee: settings.coins_per_rupee,
+      minWithdrawalInr: settings.min_withdrawal_inr,
+      supportEmail: (process.env.SUPPORT_EMAIL || 'support@earnflow-app.example').trim(),
+      supabaseEnabled: isSupabaseConfigured(),
+      supabaseUrl: getSupabaseUrl(),
+      supabaseKey: getSupabasePublishableKey(),
+      storageMode: isSupabaseStoreEnabled() ? 'supabase-postgres' : 'sqlite',
+      demoAuthEnabled: process.env.ENABLE_DEMO_AUTH !== 'false',
+      demoAdminEnabled: process.env.ENABLE_DEMO_ADMIN === 'true'
+    });
+  })
+);
 
-router.get('/me', requireAuth, (req, res) => {
-  const settings = getSettings();
-  res.json({
-    user: req.user,
-    adminVerified: Boolean(req.authPayload?.adminVerified),
-    coinsPerRupee: settings.coins_per_rupee,
-    minWithdrawalInr: settings.min_withdrawal_inr
-  });
-});
+router.get(
+  '/me',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const settings = await getSettings();
+    res.json({
+      user: req.user,
+      adminVerified: Boolean(req.authPayload?.adminVerified),
+      coinsPerRupee: settings.coins_per_rupee,
+      minWithdrawalInr: settings.min_withdrawal_inr
+    });
+  })
+);
 
-router.post('/google-demo', authLimiter, (req, res) => {
-  if (process.env.ENABLE_DEMO_AUTH === 'false') {
-    return res.status(403).json({ error: 'Demo authentication is disabled.' });
-  }
-  const { preset } = req.body || {};
-
-  if (preset === 'admin') {
-    if (process.env.ENABLE_DEMO_ADMIN !== 'true') {
-      logSecurityEvent('blocked_demo_admin_attempt', {
-        ip: extractClientIp(req),
-        deviceHash: extractDeviceHash(req),
-        detail: 'Blocked unauthenticated Demo Admin shortcut'
-      });
-      return res.status(403).json({ error: 'Admin access requires Owner Sign-In with Security PIN.' });
+router.post(
+  '/google-demo',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    if (process.env.ENABLE_DEMO_AUTH === 'false') {
+      return res.status(403).json({ error: 'Demo authentication is disabled.' });
     }
-    const adminUser = db.prepare('SELECT * FROM users WHERE email = ?').get('admin@earnflow.local');
-    if (!adminUser) return res.status(404).json({ error: 'Admin account missing.' });
-    return res.json({
-      token: createSessionToken(adminUser, { adminVerified: true }),
-      user: sanitizeUser(adminUser)
-    });
-  }
+    const { preset } = req.body || {};
 
-  if (preset !== 'user') {
-    return res.status(400).json({ error: 'Only Demo User preview is allowed here.' });
-  }
+    if (preset === 'admin') {
+      if (process.env.ENABLE_DEMO_ADMIN !== 'true') {
+        void logSecurityEvent('blocked_demo_admin_attempt', {
+          ip: extractClientIp(req),
+          deviceHash: extractDeviceHash(req),
+          detail: 'Blocked unauthenticated Demo Admin shortcut'
+        });
+        return res.status(403).json({ error: 'Admin access requires Owner Sign-In with Security PIN.' });
+      }
+      await ensureSupabaseAdminAccount();
+      const adminUser = await verifyUserCredentials({
+        email: 'admin@earnflow.local',
+        password: process.env.ADMIN_INITIAL_PASSWORD || 'Admin@12345'
+      });
+      if (!adminUser) return res.status(404).json({ error: 'Admin account missing.' });
+      return res.json({
+        token: createSessionToken(adminUser, { adminVerified: true }),
+        user: sanitizeUser(adminUser)
+      });
+    }
 
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get('rahul@earnflow.local');
-  if (!user) return res.status(404).json({ error: 'Demo account missing.' });
-  if (user.is_banned) return res.status(403).json({ error: 'This account is suspended.' });
+    if (preset !== 'user') {
+      return res.status(400).json({ error: 'Only Demo User preview is allowed here.' });
+    }
 
-  const token = createSessionToken(user);
-  return res.json({ token, user: sanitizeUser(user) });
-});
+    const user = await getOrCreateDemoUser();
+    if (!user) return res.status(404).json({ error: 'Demo account missing.' });
+    if (user.is_banned) return res.status(403).json({ error: 'This account is suspended.' });
 
-router.post('/owner-login', ownerPinLimiter, (req, res) => {
-  const { email, password, adminPin } = req.body || {};
-  const clientIp = extractClientIp(req);
-  const deviceHash = extractDeviceHash(req);
-  const configuredPin = (process.env.ADMIN_ACCESS_PIN || '').trim();
+    const token = createSessionToken(user);
+    return res.json({ token, user: sanitizeUser(user) });
+  })
+);
 
-  if (!configuredPin) {
-    return res.status(503).json({ error: 'Owner Admin PIN is not configured on the server.' });
-  }
+router.post(
+  '/owner-login',
+  ownerPinLimiter,
+  asyncHandler(async (req, res) => {
+    const { email, password, adminPin } = req.body || {};
+    const clientIp = extractClientIp(req);
+    const deviceHash = extractDeviceHash(req);
+    const configuredPin = (process.env.ADMIN_ACCESS_PIN || '').trim();
 
-  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail);
-  const isOwnerEmail = getAdminEmailSet().has(normalizedEmail);
+    if (!configuredPin) {
+      return res.status(503).json({ error: 'Owner Admin PIN is not configured on the server.' });
+    }
 
-  if (
-    !isOwnerEmail ||
-    !user ||
-    user.role !== 'admin' ||
-    !verifyPassword(password, user.password_hash) ||
-    !timingSafeEqualsText(adminPin, configuredPin)
-  ) {
-    logSecurityEvent('failed_owner_admin_login', {
-      userId: user?.id || null,
-      ip: clientIp,
-      deviceHash,
-      detail: `Failed owner admin login for ${normalizedEmail || 'empty'}`
-    });
-    return res.status(401).json({ error: 'Invalid owner credentials or security PIN.' });
-  }
+    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const isOwnerEmail = getAdminEmailSet().has(normalizedEmail);
+    if (!isOwnerEmail || !timingSafeEqualsText(adminPin, configuredPin)) {
+      void logSecurityEvent('failed_owner_admin_login', {
+        ip: clientIp,
+        deviceHash,
+        detail: `Failed owner admin login for ${normalizedEmail || 'empty'}`
+      });
+      return res.status(401).json({ error: 'Invalid owner credentials or security PIN.' });
+    }
 
-  if (user.is_banned) {
-    return res.status(403).json({ error: 'Account suspended.' });
-  }
+    if (isSupabaseStoreEnabled()) {
+      await ensureSupabaseAdminAccount();
+    }
+    const user = await verifyUserCredentials({ email: normalizedEmail, password });
+    if (!user || user.role !== 'admin') {
+      void logSecurityEvent('failed_owner_admin_login', {
+        userId: user?.id || null,
+        ip: clientIp,
+        deviceHash,
+        detail: `Failed owner admin login for ${normalizedEmail || 'empty'}`
+      });
+      return res.status(401).json({ error: 'Invalid owner credentials or security PIN.' });
+    }
 
-  const token = createSessionToken(user, { adminVerified: true });
-  return res.json({ token, user: sanitizeUser(user) });
-});
+    if (user.is_banned) {
+      return res.status(403).json({ error: 'Account suspended.' });
+    }
 
-router.post('/supabase-session', authLimiter, async (req, res) => {
-  try {
+    const token = createSessionToken(user, { adminVerified: true });
+    return res.json({ token, user: sanitizeUser(user) });
+  })
+);
+
+router.post(
+  '/supabase-session',
+  authLimiter,
+  asyncHandler(async (req, res) => {
     const { accessToken, adminPin } = req.body || {};
     if (!accessToken) {
       return res.status(400).json({ error: 'Supabase access token is required.' });
@@ -144,7 +180,7 @@ router.post('/supabase-session', authLimiter, async (req, res) => {
     const clientIp = extractClientIp(req);
     const deviceHash = extractDeviceHash(req);
 
-    const user = upsertOAuthUser({
+    const user = await upsertOAuthUser({
       id: supaUser.id,
       email: supaUser.email,
       fullName: supaUser.user_metadata?.full_name || supaUser.user_metadata?.name || supaUser.email.split('@')[0],
@@ -162,144 +198,65 @@ router.post('/supabase-session', authLimiter, async (req, res) => {
 
     const token = createSessionToken(user, { adminVerified });
     return res.json({ token, user: sanitizeUser(user), adminVerified });
-  } catch (err) {
-    return res.status(err.status || 500).json({ error: err.message || 'Failed to exchange Supabase session.' });
-  }
-});
+  })
+);
 
-router.post('/register', authLimiter, (req, res) => {
-  const { email, password, fullName, referralCode } = req.body || {};
-  if (!email || !email.includes('@') || !password || password.length < 6) {
-    return res.status(400).json({ error: 'Valid email and password (min 6 characters) are required.' });
-  }
+router.post(
+  '/register',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { email, password, fullName, referralCode } = req.body || {};
+    if (!email || !email.includes('@') || !password || password.length < 6) {
+      return res.status(400).json({ error: 'Valid email and password (min 6 characters) are required.' });
+    }
 
-  const normalizedEmail = email.trim().toLowerCase();
-  const clientIp = extractClientIp(req);
-  const deviceHash = extractDeviceHash(req);
-
-  try {
-    const created = withTransaction(() => {
-      const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
-      if (existing) {
-        throw Object.assign(new Error('An account with this email already exists.'), { status: 409 });
-      }
-
-      const role = getAdminEmailSet().has(normalizedEmail) ? 'admin' : 'user';
-      assertDeviceBindingAllowed({
-        existingUserId: null,
-        deviceHash,
-        clientIp,
-        role,
-        authProvider: 'email'
-      });
-
-      const settings = getSettings();
-      let referrer = null;
-      if (typeof referralCode === 'string' && referralCode.trim() && settings.referral_enabled) {
-        const cleanCode = referralCode.trim().toUpperCase();
-        referrer = db.prepare('SELECT * FROM users WHERE referral_code = ?').get(cleanCode);
-        if (!referrer) {
-          throw Object.assign(new Error('Invalid referral code.'), { status: 400 });
-        }
-        if (referrer.bound_device_hash && deviceHash && referrer.bound_device_hash === deviceHash) {
-          logSecurityEvent('self_referral_clone_blocked', {
-            userId: referrer.id,
-            ip: clientIp,
-            deviceHash,
-            detail: `Blocked referral registration from same device as ${referrer.email}`
-          });
-          throw Object.assign(
-            new Error('Referral cannot be used from the same mobile/device as the inviter.'),
-            { status: 403 }
-          );
-        }
-      }
-
-      const id = crypto.randomUUID();
-      const now = new Date().toISOString();
-      const bindHash = settings.strict_device_binding && role !== 'admin' && deviceHash ? deviceHash : null;
-
-      db.prepare(`
-        INSERT INTO users (
-          id, email, password_hash, full_name, auth_provider, role,
-          available_coins, locked_coins, lifetime_coins,
-          referral_code, referred_by, bound_device_hash, last_ip, created_at
-        )
-        VALUES (?, ?, ?, ?, 'email', ?, 0, 0, 0, ?, ?, ?, ?, ?)
-      `).run(
-        id,
-        normalizedEmail,
-        hashPassword(password),
-        (fullName || normalizedEmail.split('@')[0]).trim(),
-        role,
-        generateReferralCode(),
-        referrer ? referrer.id : null,
-        bindHash,
-        clientIp,
-        now
-      );
-
-      if (referrer) {
-        db.prepare(`
-          INSERT INTO referrals (id, referrer_id, referee_id, device_hash, ip_address, referrer_coins, referee_coins, status, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-        `).run(
-          crypto.randomUUID(),
-          referrer.id,
-          id,
-          bindHash || '',
-          clientIp,
-          settings.referrer_bonus_coins,
-          settings.referee_bonus_coins,
-          now
-        );
-      }
-
-      return db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+    const created = await registerEmailAccount({
+      email,
+      password,
+      fullName,
+      referralCode,
+      deviceHash: extractDeviceHash(req),
+      clientIp: extractClientIp(req)
     });
 
     const token = createSessionToken(created);
     return res.status(201).json({ token, user: sanitizeUser(created) });
-  } catch (err) {
-    return res.status(err.status || 400).json({ error: err.message });
-  }
-});
+  })
+);
 
-router.post('/login', authLimiter, (req, res) => {
-  const { email, password } = req.body || {};
-  if (!email || !password) {
-    return res.status(400).json({ error: 'Email and password are required.' });
-  }
+router.post(
+  '/login',
+  authLimiter,
+  asyncHandler(async (req, res) => {
+    const { email, password } = req.body || {};
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required.' });
+    }
 
-  const normalizedEmail = email.trim().toLowerCase();
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail);
-  if (!user || !verifyPassword(password, user.password_hash)) {
-    return res.status(401).json({ error: 'Invalid email or password.' });
-  }
-  if (user.is_banned) {
-    return res.status(403).json({ error: 'Your account has been suspended.' });
-  }
+    const user = await verifyUserCredentials({ email, password });
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+    if (user.is_banned) {
+      return res.status(403).json({ error: 'Your account has been suspended.' });
+    }
 
-  // Admin accounts must sign in via /owner-login with Security PIN
-  if (user.role === 'admin') {
-    return res.status(403).json({ error: 'Please use Owner Admin Login with your Security PIN.' });
-  }
+    if (user.role === 'admin') {
+      return res.status(403).json({ error: 'Please use Owner Admin Login with your Security PIN.' });
+    }
 
-  try {
-    assertDeviceBindingAllowed({
+    await assertDeviceBindingAllowed({
       existingUserId: user.id,
       deviceHash: extractDeviceHash(req),
       clientIp: extractClientIp(req),
       role: user.role,
       authProvider: user.auth_provider
     });
-  } catch (err) {
-    return res.status(err.status || 403).json({ error: err.message });
-  }
 
-  const freshUser = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
-  const token = createSessionToken(freshUser);
-  return res.json({ token, user: sanitizeUser(freshUser) });
-});
+    const freshUser = await getUserById(user.id);
+    const token = createSessionToken(freshUser);
+    return res.json({ token, user: sanitizeUser(freshUser) });
+  })
+);
 
 export default router;
