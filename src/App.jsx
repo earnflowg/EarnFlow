@@ -1,0 +1,423 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Banknote,
+  BookOpen,
+  Coins,
+  FileText,
+  Film,
+  Home,
+  LogOut,
+  Play,
+  RotateCw,
+  Shield,
+  Sliders,
+  Users,
+  Wallet
+} from 'lucide-react';
+import {
+  apiRequest,
+  exchangeSupabaseSession,
+  getStoredToken,
+  getSupabaseClient,
+  setPendingReferral,
+  setStoredToken
+} from './api.js';
+import AuthView from './components/AuthView.jsx';
+import { ArticleEarnView, SpinWheelView, VideoEarnView } from './components/EarnModules.jsx';
+import StreakWidget from './components/StreakWidget.jsx';
+import ReferralCard from './components/ReferralCard.jsx';
+import WalletView from './components/WalletView.jsx';
+import AdminView from './components/AdminView.jsx';
+import LegalPages from './components/LegalPages.jsx';
+
+export default function App() {
+  const [config, setConfig] = useState({
+    siteName: 'EarnFlow',
+    coinsPerRupee: 100,
+    minWithdrawalInr: 50,
+    supabaseEnabled: false,
+    supabaseUrl: '',
+    supabaseKey: '',
+    demoAuthEnabled: true,
+    demoAdminEnabled: false
+  });
+  const [user, setUser] = useState(null);
+  const [adminVerified, setAdminVerified] = useState(false);
+  const [overview, setOverview] = useState(null);
+  const [view, setView] = useState('dashboard');
+  const [adminTab, setAdminTab] = useState('withdrawals');
+  const [booting, setBooting] = useState(true);
+  const [toast, setToast] = useState(null);
+  const toastTimerRef = useRef(null);
+
+  function notify(message, isError = false) {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ message, isError });
+    toastTimerRef.current = setTimeout(() => setToast(null), 4200);
+  }
+
+  async function refreshOverview() {
+    const data = await apiRequest('/earn/overview');
+    setOverview(data);
+    setConfig((prev) => ({
+      ...prev,
+      siteName: data.settings.site_name,
+      coinsPerRupee: data.settings.coins_per_rupee,
+      minWithdrawalInr: data.settings.min_withdrawal_inr
+    }));
+    const me = await apiRequest('/auth/me');
+    setUser(me.user);
+    const verifiedAdmin = Boolean(me.user?.role === 'admin' && me.adminVerified);
+    setAdminVerified(verifiedAdmin);
+    if (verifiedAdmin) {
+      setView('admin');
+    }
+  }
+
+  useEffect(() => {
+    let subscription = null;
+
+    async function boot() {
+      try {
+        const cfg = await apiRequest('/auth/config');
+        setConfig(cfg);
+
+        if (cfg.supabaseEnabled && cfg.supabaseUrl && cfg.supabaseKey) {
+          const client = getSupabaseClient(cfg.supabaseUrl, cfg.supabaseKey);
+          const { data: sessionData } = await client.auth.getSession();
+          const accessToken = sessionData?.session?.access_token;
+          if (accessToken && !getStoredToken()) {
+            try {
+              await exchangeSupabaseSession(accessToken);
+            } catch (err) {
+              setStoredToken('');
+              await client.auth.signOut().catch(() => {});
+              notify(err.message, true);
+            }
+          }
+
+          const { data: listener } = client.auth.onAuthStateChange(async (event, session) => {
+            if (event === 'SIGNED_IN' && session?.access_token && !getStoredToken()) {
+              try {
+                await exchangeSupabaseSession(session.access_token);
+                await refreshOverview();
+              } catch (err) {
+                setStoredToken('');
+                await client.auth.signOut().catch(() => {});
+                notify(err.message, true);
+              }
+            }
+          });
+          subscription = listener?.subscription || null;
+        }
+
+        if (getStoredToken()) {
+          await refreshOverview();
+        }
+      } catch (err) {
+        setStoredToken('');
+        setUser(null);
+        setAdminVerified(false);
+        if (err?.message && !String(err.message).includes('Authentication required')) {
+          notify(err.message, true);
+        }
+      } finally {
+        setBooting(false);
+      }
+    }
+
+    boot();
+    return () => {
+      if (subscription) subscription.unsubscribe();
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  async function handleSignedIn(loggedInUser, meta = {}) {
+    setUser(loggedInUser);
+    const isVerifiedAdmin = Boolean(loggedInUser?.role === 'admin' && meta.adminVerified);
+    setAdminVerified(isVerifiedAdmin);
+    if (isVerifiedAdmin) {
+      setView('admin');
+      setAdminTab('withdrawals');
+    } else {
+      setView('dashboard');
+    }
+    await refreshOverview();
+  }
+
+  async function handleLogout() {
+    setStoredToken('');
+    setPendingReferral('');
+    if (config.supabaseEnabled && config.supabaseUrl && config.supabaseKey) {
+      const client = getSupabaseClient(config.supabaseUrl, config.supabaseKey);
+      if (client) await client.auth.signOut().catch(() => {});
+    }
+    setUser(null);
+    setAdminVerified(false);
+    setOverview(null);
+  }
+
+  if (booting) {
+    return <div style={{ padding: 40, textAlign: 'center' }}>Loading {config.siteName}...</div>;
+  }
+
+  if (!user || !overview) {
+    return (
+      <div>
+        <AuthView config={config} onSuccess={handleSignedIn} />
+        <div className="footer" style={{ maxWidth: 960, margin: '0 auto' }}>
+          <span>© {new Date().getFullYear()} {config.siteName}</span>
+          <div className="footer-links">
+            <button onClick={() => setView('about')}>About</button>
+            <button onClick={() => setView('privacy')}>Privacy Policy</button>
+            <button onClick={() => setView('terms')}>Terms</button>
+            <button onClick={() => setView('contact')}>Contact</button>
+          </div>
+        </div>
+        {['about', 'privacy', 'terms', 'contact'].includes(view) && (
+          <div style={{ maxWidth: 720, margin: '0 auto 36px', padding: '0 16px' }}>
+            <LegalPages
+              page={view}
+              siteName={config.siteName}
+              coinsPerRupee={config.coinsPerRupee}
+              minWithdrawalInr={config.minWithdrawalInr}
+            />
+          </div>
+        )}
+        {toast && (
+          <div className={`toast ${toast.isError ? 'error' : ''}`}>
+            {toast.message}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const isAdmin = user.role === 'admin' && adminVerified;
+  const adminNavItems = [
+    { id: 'withdrawals', label: 'Payouts', icon: Banknote },
+    { id: 'settings', label: 'Rules & Limits', icon: Sliders },
+    { id: 'videos', label: 'Manage Videos', icon: Film },
+    { id: 'articles', label: 'Manage Articles', icon: FileText },
+    { id: 'users', label: 'Users & Audit', icon: Users }
+  ];
+  const userNavItems = [
+    { id: 'dashboard', label: 'Home', icon: Home },
+    { id: 'videos', label: 'Videos', icon: Play },
+    { id: 'articles', label: 'Articles', icon: BookOpen },
+    { id: 'spin', label: 'Spin', icon: RotateCw },
+    { id: 'wallet', label: 'Wallet', icon: Wallet }
+  ];
+  const navItems = isAdmin ? adminNavItems : userNavItems;
+  const activeNavId = isAdmin ? adminTab : view;
+
+  function handleNavSelect(id) {
+    if (isAdmin) {
+      setAdminTab(id);
+      setView('admin');
+    } else {
+      setView(id);
+    }
+  }
+
+  const availableInr = (user.available_coins / config.coinsPerRupee).toFixed(2);
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-badge">
+            {isAdmin ? <Shield size={18} /> : <Coins size={18} />}
+          </div>
+          <span>{isAdmin ? `${config.siteName} Admin` : config.siteName}</span>
+        </div>
+
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              className={`nav-btn ${activeNavId === item.id ? 'active' : ''}`}
+              onClick={() => handleNavSelect(item.id)}
+            >
+              <Icon size={18} />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+
+        <div style={{ marginTop: 'auto', paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+          <div style={{ fontSize: '0.84rem', marginBottom: 10 }}>
+            <strong>{user.full_name}</strong>
+            <div className="muted" style={{ fontSize: '0.76rem' }}>{user.email}</div>
+          </div>
+          <button className="nav-btn" onClick={handleLogout}>
+            <LogOut size={16} /> Sign Out
+          </button>
+        </div>
+      </aside>
+
+      <div className="main-area">
+        <header className="topbar">
+          <div className="topbar-title">
+            <strong className="topbar-brand">
+              {isAdmin ? `${config.siteName} Admin Console` : config.siteName}
+            </strong>
+            <span className="muted topbar-subtitle">
+              {isAdmin ? 'Manual Payouts, Security & Content Management' : `${config.coinsPerRupee} coins = ₹1`}
+            </span>
+          </div>
+          <div className="topbar-actions">
+            {isAdmin ? (
+              <span className="badge" style={{ padding: '7px 14px', fontSize: '0.85rem' }}>
+                <Shield size={15} /> OWNER ADMIN
+              </span>
+            ) : (
+              <button className="wallet-pill" style={{ cursor: 'pointer' }} onClick={() => setView('wallet')}>
+                <Coins size={16} />
+                <span>{user.available_coins} coins</span>
+                <span>(₹{availableInr})</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary topbar-signout"
+              onClick={handleLogout}
+              title="Sign Out"
+              aria-label="Sign Out"
+            >
+              <LogOut size={15} />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </header>
+
+        <main className="content">
+          {isAdmin ? (
+            <AdminView
+              activeTab={adminTab}
+              onTabChange={setAdminTab}
+              onSettingsUpdated={refreshOverview}
+              notify={notify}
+            />
+          ) : (
+            <>
+              {view === 'dashboard' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                  <StreakWidget streak={overview.streak} onClaimed={refreshOverview} notify={notify} />
+
+                  <div className="grid-3">
+                    <div className="card">
+                      <div className="muted">Available Wallet</div>
+                      <div className="stat-value">{user.available_coins} coins</div>
+                      <span className="badge green">≈ ₹{availableInr} (Min ₹{config.minWithdrawalInr})</span>
+                    </div>
+                    <div className="card">
+                      <div className="muted">Today&apos;s Tasks</div>
+                      <div className="stat-value">
+                        {overview.progress.videosToday + overview.progress.articlesToday} done
+                      </div>
+                      <span className="badge">
+                        Videos {overview.progress.videosToday}/{overview.settings.daily_video_limit} • Articles {overview.progress.articlesToday}/{overview.settings.daily_article_limit}
+                      </span>
+                    </div>
+                    <div className="card">
+                      <div className="muted">Daily Spin Quota</div>
+                      <div className="stat-value">
+                        {Math.max(0, overview.settings.daily_spin_limit - overview.progress.spinsToday)} left
+                      </div>
+                      <span className="badge amber">
+                        Used {overview.progress.spinsToday}/{overview.settings.daily_spin_limit} today
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid-3">
+                    <div className="card">
+                      <h3>Watch Videos</h3>
+                      <p className="muted">Earn +{overview.settings.video_reward_coins} coins per video with verified watch timer.</p>
+                      <button className="btn btn-primary" onClick={() => setView('videos')}>
+                        <Play size={16} /> Open Videos
+                      </button>
+                    </div>
+                    <div className="card">
+                      <h3>Read Articles</h3>
+                      <p className="muted">Earn +{overview.settings.article_reward_coins} coins per original guide read.</p>
+                      <button className="btn btn-primary" onClick={() => setView('articles')}>
+                        <BookOpen size={16} /> Open Articles
+                      </button>
+                    </div>
+                    <div className="card">
+                      <h3>Spin &amp; Win</h3>
+                      <p className="muted">Try your daily spin wheel for bonus coins up to {Math.max(...overview.settings.spin_segments)} coins.</p>
+                      <button className="btn btn-primary" onClick={() => setView('spin')}>
+                        <RotateCw size={16} /> Open Spin Wheel
+                      </button>
+                    </div>
+                  </div>
+
+                  <ReferralCard referral={overview.referral} onApplied={refreshOverview} notify={notify} />
+                </div>
+              )}
+
+              {view === 'videos' && <VideoEarnView overview={overview} onRefresh={refreshOverview} notify={notify} />}
+              {view === 'articles' && <ArticleEarnView overview={overview} onRefresh={refreshOverview} notify={notify} />}
+              {view === 'spin' && <SpinWheelView overview={overview} onRefresh={refreshOverview} notify={notify} />}
+              {view === 'wallet' && (
+                <WalletView
+                  onBalanceChange={(w) => setUser((prev) => ({ ...prev, ...w }))}
+                  notify={notify}
+                />
+              )}
+              {['about', 'privacy', 'terms', 'contact'].includes(view) && (
+                <LegalPages
+                  page={view}
+                  siteName={config.siteName}
+                  coinsPerRupee={config.coinsPerRupee}
+                  minWithdrawalInr={config.minWithdrawalInr}
+                />
+              )}
+            </>
+          )}
+        </main>
+
+        <footer className="footer">
+          <span>
+            © {new Date().getFullYear()} {config.siteName} • {isAdmin ? 'Admin Control Console' : 'Manual UPI Verification'}
+          </span>
+          {!isAdmin && (
+            <div className="footer-links">
+              <button onClick={() => setView('about')}>About Us</button>
+              <button onClick={() => setView('privacy')}>Privacy Policy</button>
+              <button onClick={() => setView('terms')}>Terms &amp; Conditions</button>
+              <button onClick={() => setView('contact')}>Contact Us</button>
+            </div>
+          )}
+        </footer>
+      </div>
+
+      <nav className="mobile-nav">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              className={activeNavId === item.id ? 'active' : ''}
+              onClick={() => handleNavSelect(item.id)}
+            >
+              <Icon size={18} />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {toast && (
+        <div className={`toast ${toast.isError ? 'error' : ''}`}>
+          {toast.message}
+        </div>
+      )}
+    </div>
+  );
+}
