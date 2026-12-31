@@ -38,6 +38,7 @@ router.get('/config', (_req, res) => {
     siteName: settings.site_name,
     coinsPerRupee: settings.coins_per_rupee,
     minWithdrawalInr: settings.min_withdrawal_inr,
+    supportEmail: (process.env.SUPPORT_EMAIL || 'support@earnflow-app.example').trim(),
     supabaseEnabled: isSupabaseConfigured(),
     supabaseUrl: getSupabaseUrl(),
     supabaseKey: getSupabasePublishableKey(),
