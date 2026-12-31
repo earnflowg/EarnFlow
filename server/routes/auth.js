@@ -141,9 +141,7 @@ router.post(
       return res.status(401).json({ error: 'Invalid owner credentials or security PIN.' });
     }
 
-    if (isSupabaseStoreEnabled()) {
-      await ensureSupabaseAdminAccount();
-    }
+    await ensureSupabaseAdminAccount();
     const user = await verifyUserCredentials({ email: normalizedEmail, password });
     if (!user || user.role !== 'admin') {
       void logSecurityEvent('failed_owner_admin_login', {
