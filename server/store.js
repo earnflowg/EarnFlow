@@ -71,35 +71,68 @@ export function isUuid(val) {
   return typeof val === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val.trim());
 }
 
+function parsePositiveIntArray(raw, fallback, { minLen = 1, exactLen = null } = {}) {
+  try {
+    const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (Array.isArray(arr) && arr.length >= minLen && (exactLen == null || arr.length === exactLen)) {
+      return arr.map((n) => Math.max(0, Math.floor(Number(n) || 0)));
+    }
+  } catch {
+    // keep fallback
+  }
+  return fallback;
+}
+
 function normalizeSettings(row) {
-  let spinSegments = [5, 10, 15, 25, 0, 20, 50, 10];
-  try {
-    const rawSpin = typeof row.spin_segments === 'string' ? JSON.parse(row.spin_segments) : row.spin_segments;
-    if (Array.isArray(rawSpin) && rawSpin.length >= 2) {
-      spinSegments = rawSpin.map((n) => Math.max(0, Math.floor(Number(n) || 0)));
-    }
-  } catch {
-    // keep fallback
-  }
-
-  let streakRewards = [10, 15, 25, 35, 50, 75, 150];
-  try {
-    const rawStreak = typeof row.streak_rewards === 'string' ? JSON.parse(row.streak_rewards) : row.streak_rewards;
-    if (Array.isArray(rawStreak) && rawStreak.length === 7) {
-      streakRewards = rawStreak.map((n) => Math.max(0, Math.floor(Number(n) || 0)));
-    }
-  } catch {
-    // keep fallback
-  }
-
   return {
     ...row,
-    spin_segments: spinSegments,
+    spin_segments: parsePositiveIntArray(row.spin_segments, [5, 10, 15, 25, 0, 20, 50, 10], { minLen: 2 }),
     streak_enabled: Boolean(row.streak_enabled ?? true),
-    streak_rewards: streakRewards,
+    streak_rewards: parsePositiveIntArray(row.streak_rewards, [10, 15, 25, 35, 50, 75, 150], { exactLen: 7 }),
     referral_enabled: Boolean(row.referral_enabled ?? true),
-    strict_device_binding: Boolean(row.strict_device_binding ?? true)
+    strict_device_binding: Boolean(row.strict_device_binding ?? true),
+    daily_scratch_limit: Number(row.daily_scratch_limit ?? 3),
+    scratch_rewards: parsePositiveIntArray(row.scratch_rewards, [5, 10, 15, 25, 35, 50], { minLen: 1 }),
+    daily_quiz_limit: Number(row.daily_quiz_limit ?? 5),
+    quiz_reward_coins: Number(row.quiz_reward_coins ?? 10),
+    daily_mission_bonus_coins: Number(row.daily_mission_bonus_coins ?? 30)
   };
+}
+
+function maskDisplayName(name) {
+  const clean = typeof name === 'string' ? name.trim() : '';
+  if (!clean) return 'Member';
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0].slice(0, 12)} ${parts[1][0].toUpperCase()}.`;
+  }
+  const single = parts[0];
+  if (single.length <= 2) return `${single[0]}***`;
+  return `${single.slice(0, Math.min(4, single.length - 1))}***`;
+}
+
+function normalizeQuizQuestion(row, { includeAnswer = false } = {}) {
+  if (!row) return null;
+  let options = [];
+  try {
+    const parsed = typeof row.options === 'string' ? JSON.parse(row.options) : row.options;
+    if (Array.isArray(parsed)) options = parsed.map((o) => String(o));
+  } catch {
+    options = [];
+  }
+  const base = {
+    id: row.id,
+    question: row.question,
+    options,
+    category: row.category || 'General',
+    reward_coins: row.reward_coins,
+    is_active: row.is_active ? 1 : 0,
+    created_at: row.created_at
+  };
+  if (includeAnswer) {
+    base.correct_index = Number(row.correct_index ?? 0);
+  }
+  return base;
 }
 
 function normalizeUser(row) {
@@ -312,6 +345,11 @@ export async function updateSettings(next) {
           referrer_bonus_coins = ?,
           referee_bonus_coins = ?,
           strict_device_binding = ?,
+          daily_scratch_limit = ?,
+          scratch_rewards = ?,
+          daily_quiz_limit = ?,
+          quiz_reward_coins = ?,
+          daily_mission_bonus_coins = ?,
           updated_at = ?
       WHERE id = 1
     `).run(
@@ -332,6 +370,11 @@ export async function updateSettings(next) {
       next.referrer_bonus_coins,
       next.referee_bonus_coins,
       next.strict_device_binding ? 1 : 0,
+      next.daily_scratch_limit,
+      JSON.stringify(next.scratch_rewards),
+      next.daily_quiz_limit,
+      next.quiz_reward_coins,
+      next.daily_mission_bonus_coins,
       next.updated_at
     );
     return getSqliteSettings();
@@ -358,6 +401,11 @@ export async function updateSettings(next) {
       referrer_bonus_coins: next.referrer_bonus_coins,
       referee_bonus_coins: next.referee_bonus_coins,
       strict_device_binding: Boolean(next.strict_device_binding),
+      daily_scratch_limit: next.daily_scratch_limit,
+      scratch_rewards: next.scratch_rewards,
+      daily_quiz_limit: next.daily_quiz_limit,
+      quiz_reward_coins: next.quiz_reward_coins,
+      daily_mission_bonus_coins: next.daily_mission_bonus_coins,
       updated_at: next.updated_at
     })
     .eq('id', 1)
@@ -936,6 +984,84 @@ export async function getReferralSummary(userId, settingsInput = null) {
   };
 }
 
+async function getCommunitySummary(userId) {
+  if (!isSupabaseStoreEnabled()) {
+    const topUsers = db
+      .prepare('SELECT id, full_name, lifetime_coins, streak_count FROM users WHERE role = \'user\' AND is_banned = 0 ORDER BY lifetime_coins DESC, created_at ASC LIMIT 8')
+      .all();
+    const paidWithdrawals = db
+      .prepare(`
+        SELECT w.id, w.amount_inr, w.payout_method, w.reviewed_at, w.created_at, u.full_name
+        FROM withdrawal_requests w
+        JOIN users u ON u.id = w.user_id
+        WHERE w.status = 'paid'
+        ORDER BY COALESCE(w.reviewed_at, w.created_at) DESC
+        LIMIT 8
+      `)
+      .all();
+
+    return {
+      leaderboard: topUsers.map((u, i) => ({
+        rank: i + 1,
+        displayName: maskDisplayName(u.full_name),
+        lifetimeCoins: Number(u.lifetime_coins || 0),
+        streakCount: Number(u.streak_count || 0),
+        isYou: u.id === userId
+      })),
+      recentPayouts: paidWithdrawals.map((w) => ({
+        id: w.id,
+        displayName: maskDisplayName(w.full_name),
+        amountInr: Number(w.amount_inr),
+        method: w.payout_method === 'bank' ? 'Bank' : 'UPI',
+        paidAt: w.reviewed_at || w.created_at
+      }))
+    };
+  }
+
+  const supa = getSupabaseAdmin();
+  const [{ data: topUsers }, { data: paidWithdrawals }] = await Promise.all([
+    supa
+      .from('profiles')
+      .select('id, full_name, lifetime_coins, streak_count')
+      .eq('role', 'user')
+      .eq('is_banned', false)
+      .order('lifetime_coins', { ascending: false })
+      .order('created_at', { ascending: true })
+      .limit(8),
+    supa
+      .from('withdrawal_requests')
+      .select('id, user_id, amount_inr, payout_method, reviewed_at, created_at')
+      .eq('status', 'paid')
+      .order('reviewed_at', { ascending: false, nullsFirst: false })
+      .limit(8)
+  ]);
+
+  const paidList = paidWithdrawals || [];
+  let nameMap = new Map();
+  if (paidList.length > 0) {
+    const ids = Array.from(new Set(paidList.map((w) => w.user_id)));
+    const { data: profs } = await supa.from('profiles').select('id, full_name').in('id', ids);
+    nameMap = new Map((profs || []).map((p) => [p.id, p.full_name]));
+  }
+
+  return {
+    leaderboard: (topUsers || []).map((u, i) => ({
+      rank: i + 1,
+      displayName: maskDisplayName(u.full_name),
+      lifetimeCoins: Number(u.lifetime_coins || 0),
+      streakCount: Number(u.streak_count || 0),
+      isYou: u.id === userId
+    })),
+    recentPayouts: paidList.map((w) => ({
+      id: w.id,
+      displayName: maskDisplayName(nameMap.get(w.user_id)),
+      amountInr: Number(w.amount_inr),
+      method: w.payout_method === 'bank' ? 'Bank' : 'UPI',
+      paidAt: w.reviewed_at || w.created_at
+    }))
+  };
+}
+
 export async function getEarnOverview(userId) {
   const settings = await getSettings();
   const dayKey = getTodayKey();
@@ -950,6 +1076,15 @@ export async function getEarnOverview(userId) {
     const spinsToday = db
       .prepare('SELECT COUNT(*) AS count FROM spin_logs WHERE user_id = ? AND day_key = ?')
       .get(userId, dayKey).count;
+    const scratchesToday = db
+      .prepare('SELECT COUNT(*) AS count FROM scratch_logs WHERE user_id = ? AND day_key = ?')
+      .get(userId, dayKey).count;
+    const quizAttemptsToday = db
+      .prepare('SELECT question_id, selected_index, is_correct, reward_coins FROM quiz_attempts WHERE user_id = ? AND day_key = ?')
+      .all(userId, dayKey);
+    const missionClaimedToday = Boolean(
+      db.prepare('SELECT 1 FROM daily_mission_claims WHERE user_id = ? AND day_key = ?').get(userId, dayKey)
+    );
 
     const doneVideos = new Set(
       db.prepare("SELECT item_id FROM task_completions WHERE user_id = ? AND task_type = 'video' AND day_key = ?").all(userId, dayKey).map((r) => r.item_id)
@@ -972,20 +1107,56 @@ export async function getEarnOverview(userId) {
       completedToday: doneArticles.has(a.id)
     }));
 
+    const attemptMap = new Map(quizAttemptsToday.map((a) => [a.question_id, {
+      selected_index: a.selected_index,
+      is_correct: Boolean(a.is_correct),
+      reward_coins: Number(a.reward_coins || 0)
+    }]));
+
+    const quizzes = db.prepare('SELECT * FROM quiz_questions WHERE is_active = 1 ORDER BY created_at DESC').all().map((q) => {
+      const safe = normalizeQuizQuestion(q, { includeAnswer: false });
+      const attempt = attemptMap.get(q.id) || null;
+      return {
+        ...safe,
+        effective_reward_coins: q.reward_coins ?? settings.quiz_reward_coins,
+        answeredToday: Boolean(attempt),
+        attempt
+      };
+    });
+
     const recentSpins = db
       .prepare('SELECT id, segment_index, reward_coins, created_at FROM spin_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 8')
       .all(userId);
+    const recentScratches = db
+      .prepare('SELECT id, reward_coins, created_at FROM scratch_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 6')
+      .all(userId);
     const userRow = db.prepare('SELECT streak_count, last_checkin_day FROM users WHERE id = ?').get(userId);
+    const quizzesToday = quizAttemptsToday.length;
 
     return {
       dayKey,
       settings,
-      progress: { videosToday, articlesToday, spinsToday },
+      progress: {
+        videosToday,
+        articlesToday,
+        spinsToday,
+        scratchesToday,
+        quizzesToday,
+        missionClaimedToday,
+        missionReady:
+          !missionClaimedToday &&
+          videosToday + articlesToday >= 1 &&
+          spinsToday + scratchesToday >= 1 &&
+          quizzesToday >= 1
+      },
       streak: buildStreakStateFromRow(userRow, settings),
       referral: await getReferralSummary(userId, settings),
       videos,
       articles,
-      recentSpins
+      quizzes,
+      recentSpins,
+      recentScratches,
+      community: await getCommunitySummary(userId)
     };
   }
 
@@ -993,19 +1164,31 @@ export async function getEarnOverview(userId) {
   const [
     { data: completionsToday },
     { count: spinsCount },
+    { count: scratchesCount },
+    { data: quizAttemptsToday },
+    { data: missionClaim },
     { data: rawVideos },
     { data: rawArticles },
+    { data: rawQuizzes },
     { data: recentSpins },
+    { data: recentScratches },
     { data: userRow },
-    referral
+    referral,
+    community
   ] = await Promise.all([
     supa.from('task_completions').select('task_type, item_id').eq('user_id', userId).eq('day_key', dayKey),
     supa.from('spin_logs').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('day_key', dayKey),
+    supa.from('scratch_logs').select('id', { count: 'exact', head: true }).eq('user_id', userId).eq('day_key', dayKey),
+    supa.from('quiz_attempts').select('question_id, selected_index, is_correct, reward_coins').eq('user_id', userId).eq('day_key', dayKey),
+    supa.from('daily_mission_claims').select('id').eq('user_id', userId).eq('day_key', dayKey).maybeSingle(),
     supa.from('videos').select('*').eq('is_active', true).order('created_at', { ascending: false }),
     supa.from('articles').select('*').eq('is_active', true).order('created_at', { ascending: false }),
+    supa.from('quiz_questions').select('id, question, options, category, reward_coins, is_active, created_at').eq('is_active', true).order('created_at', { ascending: false }),
     supa.from('spin_logs').select('id, segment_index, reward_coins, created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(8),
+    supa.from('scratch_logs').select('id, reward_coins, created_at').eq('user_id', userId).order('created_at', { ascending: false }).limit(6),
     supa.from('profiles').select('streak_count, last_checkin_day').eq('id', userId).maybeSingle(),
-    getReferralSummary(userId, settings)
+    getReferralSummary(userId, settings),
+    getCommunitySummary(userId)
   ]);
 
   const doneVideos = new Set((completionsToday || []).filter((c) => c.task_type === 'video').map((c) => c.item_id));
@@ -1025,19 +1208,54 @@ export async function getEarnOverview(userId) {
     completedToday: doneArticles.has(a.id)
   }));
 
+  const attemptMap = new Map((quizAttemptsToday || []).map((a) => [a.question_id, {
+    selected_index: a.selected_index,
+    is_correct: Boolean(a.is_correct),
+    reward_coins: Number(a.reward_coins || 0)
+  }]));
+
+  const quizzes = (rawQuizzes || []).map((q) => {
+    const safe = normalizeQuizQuestion(q, { includeAnswer: false });
+    const attempt = attemptMap.get(q.id) || null;
+    return {
+      ...safe,
+      effective_reward_coins: q.reward_coins ?? settings.quiz_reward_coins,
+      answeredToday: Boolean(attempt),
+      attempt
+    };
+  });
+
+  const videosToday = doneVideos.size;
+  const articlesToday = doneArticles.size;
+  const spinsToday = spinsCount || 0;
+  const scratchesToday = scratchesCount || 0;
+  const quizzesToday = (quizAttemptsToday || []).length;
+  const missionClaimedToday = Boolean(missionClaim);
+
   return {
     dayKey,
     settings,
     progress: {
-      videosToday: doneVideos.size,
-      articlesToday: doneArticles.size,
-      spinsToday: spinsCount || 0
+      videosToday,
+      articlesToday,
+      spinsToday,
+      scratchesToday,
+      quizzesToday,
+      missionClaimedToday,
+      missionReady:
+        !missionClaimedToday &&
+        videosToday + articlesToday >= 1 &&
+        spinsToday + scratchesToday >= 1 &&
+        quizzesToday >= 1
     },
     streak: buildStreakStateFromRow(userRow, settings),
     referral,
     videos,
     articles,
-    recentSpins: recentSpins || []
+    quizzes,
+    recentSpins: recentSpins || [],
+    recentScratches: recentScratches || [],
+    community
   };
 }
 
@@ -1452,6 +1670,178 @@ export async function playSpinWheel(userId) {
   }
 
   return rpcCall('ef_play_spin', { p_user_id: userId, p_segment_index: segmentIndex });
+}
+
+export async function playScratchCard(userId) {
+  const settings = await getSettings();
+  const pool = Array.isArray(settings.scratch_rewards) && settings.scratch_rewards.length >= 1
+    ? settings.scratch_rewards
+    : [5, 10, 15, 25, 35, 50];
+  const optionIndex = crypto.randomInt(0, pool.length);
+
+  if (!isSupabaseStoreEnabled()) {
+    return withTransaction(() => {
+      const liveSettings = getSqliteSettings();
+      const dayKey = getTodayKey();
+      const scratchesToday = db.prepare('SELECT COUNT(*) AS count FROM scratch_logs WHERE user_id = ? AND day_key = ?').get(userId, dayKey).count;
+      if (scratchesToday >= liveSettings.daily_scratch_limit) {
+        return { status: 429, body: { error: `Daily scratch card limit (${liveSettings.daily_scratch_limit}) reached. Come back tomorrow!` } };
+      }
+
+      const rewardCoins = Math.max(0, Number(pool[optionIndex]) || 0);
+      const nowIso = new Date().toISOString();
+      const scratchId = crypto.randomUUID();
+
+      db.prepare(`
+        INSERT INTO scratch_logs (id, user_id, reward_coins, day_key, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(scratchId, userId, rewardCoins, dayKey, nowIso);
+
+      if (rewardCoins > 0) {
+        db.prepare('UPDATE users SET available_coins = available_coins + ?, lifetime_coins = lifetime_coins + ? WHERE id = ?')
+          .run(rewardCoins, rewardCoins, userId);
+        db.prepare(`
+          INSERT INTO coin_transactions (id, user_id, tx_type, coins, description, reference_id, created_at)
+          VALUES (?, ?, 'scratch', ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, rewardCoins, `Scratch & Win surprise (+${rewardCoins} coins)`, scratchId, nowIso);
+      }
+
+      const wallet = db.prepare('SELECT available_coins, locked_coins, lifetime_coins FROM users WHERE id = ?').get(userId);
+      return {
+        status: 200,
+        body: {
+          scratchId,
+          rewardCoins,
+          scratchesRemaining: Math.max(0, liveSettings.daily_scratch_limit - (scratchesToday + 1)),
+          wallet
+        }
+      };
+    });
+  }
+
+  return rpcCall('ef_scratch_card', { p_user_id: userId, p_option_index: optionIndex });
+}
+
+export async function answerDailyQuiz({ userId, questionId, selectedIndex }) {
+  const idx = Math.floor(Number(selectedIndex));
+  if (!Number.isInteger(idx) || idx < 0 || idx > 3) {
+    return { status: 400, body: { error: 'Choose a valid answer option (0-3).' } };
+  }
+
+  if (!isSupabaseStoreEnabled()) {
+    return withTransaction(() => {
+      const liveSettings = getSqliteSettings();
+      const dayKey = getTodayKey();
+      const used = db.prepare('SELECT COUNT(*) AS count FROM quiz_attempts WHERE user_id = ? AND day_key = ?').get(userId, dayKey).count;
+      if (used >= liveSettings.daily_quiz_limit) {
+        return { status: 429, body: { error: `Daily quiz limit (${liveSettings.daily_quiz_limit}) reached. Come back tomorrow!` } };
+      }
+
+      const existing = db.prepare('SELECT id FROM quiz_attempts WHERE user_id = ? AND question_id = ? AND day_key = ?').get(userId, questionId, dayKey);
+      if (existing) {
+        return { status: 409, body: { error: 'You already answered this question today.' } };
+      }
+
+      const q = db.prepare('SELECT * FROM quiz_questions WHERE id = ? AND is_active = 1').get(questionId);
+      if (!q) {
+        return { status: 404, body: { error: 'Quiz question not found or inactive.' } };
+      }
+
+      const isCorrect = idx === Number(q.correct_index);
+      const rewardCoins = isCorrect ? Math.max(0, Number(q.reward_coins ?? liveSettings.quiz_reward_coins) || 0) : 0;
+      const attemptId = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO quiz_attempts (id, user_id, question_id, selected_index, is_correct, reward_coins, day_key, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(attemptId, userId, questionId, idx, isCorrect ? 1 : 0, rewardCoins, dayKey, nowIso);
+
+      if (rewardCoins > 0) {
+        db.prepare('UPDATE users SET available_coins = available_coins + ?, lifetime_coins = lifetime_coins + ? WHERE id = ?')
+          .run(rewardCoins, rewardCoins, userId);
+        db.prepare(`
+          INSERT INTO coin_transactions (id, user_id, tx_type, coins, description, reference_id, created_at)
+          VALUES (?, ?, 'quiz', ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, rewardCoins, `Daily Quiz correct answer (+${rewardCoins} coins)`, attemptId, nowIso);
+      }
+
+      const wallet = db.prepare('SELECT available_coins, locked_coins, lifetime_coins FROM users WHERE id = ?').get(userId);
+      return {
+        status: 200,
+        body: {
+          attemptId,
+          isCorrect,
+          correctIndex: Number(q.correct_index),
+          rewardCoins,
+          quizzesRemaining: Math.max(0, liveSettings.daily_quiz_limit - (used + 1)),
+          wallet
+        }
+      };
+    });
+  }
+
+  if (!isUuid(questionId)) {
+    return { status: 404, body: { error: 'Quiz question not found.' } };
+  }
+
+  return rpcCall('ef_answer_quiz', {
+    p_user_id: userId,
+    p_question_id: questionId,
+    p_selected_index: idx
+  });
+}
+
+export async function claimDailyMission(userId) {
+  if (!isSupabaseStoreEnabled()) {
+    return withTransaction(() => {
+      const liveSettings = getSqliteSettings();
+      const dayKey = getTodayKey();
+      const claimed = db.prepare('SELECT id FROM daily_mission_claims WHERE user_id = ? AND day_key = ?').get(userId, dayKey);
+      if (claimed) {
+        return { status: 409, body: { error: 'Today’s Daily Mission bonus has already been claimed!' } };
+      }
+
+      const tasksToday = db.prepare('SELECT COUNT(*) AS count FROM task_completions WHERE user_id = ? AND day_key = ?').get(userId, dayKey).count;
+      const spinsToday = db.prepare('SELECT COUNT(*) AS count FROM spin_logs WHERE user_id = ? AND day_key = ?').get(userId, dayKey).count;
+      const scratchesToday = db.prepare('SELECT COUNT(*) AS count FROM scratch_logs WHERE user_id = ? AND day_key = ?').get(userId, dayKey).count;
+      const quizzesToday = db.prepare('SELECT COUNT(*) AS count FROM quiz_attempts WHERE user_id = ? AND day_key = ?').get(userId, dayKey).count;
+
+      if (tasksToday < 1 || spinsToday + scratchesToday < 1 || quizzesToday < 1) {
+        return { status: 400, body: { error: 'Complete 1 Video/Article, 1 Spin or Scratch Card, and 1 Quiz first to unlock the Mission Bonus.' } };
+      }
+
+      const bonusCoins = Math.max(0, Number(liveSettings.daily_mission_bonus_coins) || 0);
+      const claimId = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        INSERT INTO daily_mission_claims (id, user_id, day_key, bonus_coins, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(claimId, userId, dayKey, bonusCoins, nowIso);
+
+      if (bonusCoins > 0) {
+        db.prepare('UPDATE users SET available_coins = available_coins + ?, lifetime_coins = lifetime_coins + ? WHERE id = ?')
+          .run(bonusCoins, bonusCoins, userId);
+        db.prepare(`
+          INSERT INTO coin_transactions (id, user_id, tx_type, coins, description, reference_id, created_at)
+          VALUES (?, ?, 'mission', ?, ?, ?, ?)
+        `).run(crypto.randomUUID(), userId, bonusCoins, `Daily Mission 3/3 completed (+${bonusCoins} bonus coins)`, claimId, nowIso);
+      }
+
+      const wallet = db.prepare('SELECT available_coins, locked_coins, lifetime_coins FROM users WHERE id = ?').get(userId);
+      return {
+        status: 200,
+        body: {
+          claimId,
+          bonusCoins,
+          wallet
+        }
+      };
+    });
+  }
+
+  return rpcCall('ef_claim_daily_mission', { p_user_id: userId });
 }
 
 export async function getWalletOverview(userId) {
@@ -1919,4 +2309,73 @@ export async function listSecurityLogs() {
   const supa = getSupabaseAdmin();
   const { data } = await supa.from('security_logs').select('*').order('created_at', { ascending: false }).limit(40);
   return data || [];
+}
+
+export async function listAdminQuizzes() {
+  if (!isSupabaseStoreEnabled()) {
+    return db.prepare('SELECT * FROM quiz_questions ORDER BY created_at DESC').all().map((q) => normalizeQuizQuestion(q, { includeAnswer: true }));
+  }
+  const supa = getSupabaseAdmin();
+  const { data } = await supa.from('quiz_questions').select('*').order('created_at', { ascending: false });
+  return (data || []).map((q) => normalizeQuizQuestion(q, { includeAnswer: true }));
+}
+
+export async function createAdminQuiz(payload) {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  if (!isSupabaseStoreEnabled()) {
+    db.prepare(`
+      INSERT INTO quiz_questions (id, question, options, correct_index, category, reward_coins, is_active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+    `).run(id, payload.question, JSON.stringify(payload.options), payload.correct_index, payload.category, payload.reward_coins, now);
+    return normalizeQuizQuestion(db.prepare('SELECT * FROM quiz_questions WHERE id = ?').get(id), { includeAnswer: true });
+  }
+  const supa = getSupabaseAdmin();
+  const { data, error } = await supa
+    .from('quiz_questions')
+    .insert({ id, ...payload, is_active: true, created_at: now })
+    .select('*')
+    .single();
+  if (error) throw new Error(error.message);
+  return normalizeQuizQuestion(data, { includeAnswer: true });
+}
+
+export async function updateAdminQuiz(id, updates) {
+  if (!isSupabaseStoreEnabled()) {
+    const existing = db.prepare('SELECT * FROM quiz_questions WHERE id = ?').get(id);
+    if (!existing) return null;
+    db.prepare(`
+      UPDATE quiz_questions
+      SET question = ?, options = ?, correct_index = ?, category = ?, reward_coins = ?, is_active = ?
+      WHERE id = ?
+    `).run(
+      updates.question ?? existing.question,
+      updates.options !== undefined ? JSON.stringify(updates.options) : existing.options,
+      updates.correct_index !== undefined ? updates.correct_index : existing.correct_index,
+      updates.category ?? existing.category,
+      updates.reward_coins !== undefined ? updates.reward_coins : existing.reward_coins,
+      updates.is_active !== undefined ? (updates.is_active ? 1 : 0) : existing.is_active,
+      id
+    );
+    return normalizeQuizQuestion(db.prepare('SELECT * FROM quiz_questions WHERE id = ?').get(id), { includeAnswer: true });
+  }
+  if (!isUuid(id)) return null;
+  const supa = getSupabaseAdmin();
+  const patch = {};
+  for (const [k, v] of Object.entries(updates)) {
+    if (v !== undefined) patch[k] = k === 'is_active' ? Boolean(v) : v;
+  }
+  const { data, error } = await supa.from('quiz_questions').update(patch).eq('id', id).select('*').maybeSingle();
+  if (error) throw new Error(error.message);
+  return normalizeQuizQuestion(data, { includeAnswer: true });
+}
+
+export async function deleteAdminQuiz(id) {
+  if (!isSupabaseStoreEnabled()) {
+    db.prepare('DELETE FROM quiz_questions WHERE id = ?').run(id);
+    return;
+  }
+  if (!isUuid(id)) return;
+  const supa = getSupabaseAdmin();
+  await supa.from('quiz_questions').delete().eq('id', id);
 }

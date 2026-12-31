@@ -115,6 +115,11 @@ function initSchema() {
       referrer_bonus_coins INTEGER NOT NULL DEFAULT 50,
       referee_bonus_coins INTEGER NOT NULL DEFAULT 25,
       strict_device_binding INTEGER NOT NULL DEFAULT 1,
+      daily_scratch_limit INTEGER NOT NULL DEFAULT 3,
+      scratch_rewards TEXT NOT NULL DEFAULT '[5,10,15,25,35,50]',
+      daily_quiz_limit INTEGER NOT NULL DEFAULT 5,
+      quiz_reward_coins INTEGER NOT NULL DEFAULT 10,
+      daily_mission_bonus_coins INTEGER NOT NULL DEFAULT 30,
       updated_at TEXT NOT NULL
     );
 
@@ -199,12 +204,52 @@ function initSchema() {
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       tx_type TEXT NOT NULL CHECK (
-        tx_type IN ('video', 'article', 'spin', 'streak', 'referral', 'withdraw_lock', 'withdraw_paid', 'withdraw_refund', 'admin_adjust')
+        tx_type IN ('video', 'article', 'spin', 'streak', 'referral', 'scratch', 'quiz', 'mission', 'withdraw_lock', 'withdraw_paid', 'withdraw_refund', 'admin_adjust')
       ),
       coins INTEGER NOT NULL,
       description TEXT NOT NULL,
       reference_id TEXT,
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS scratch_logs (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      reward_coins INTEGER NOT NULL CHECK (reward_coins >= 0),
+      day_key TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS quiz_questions (
+      id TEXT PRIMARY KEY,
+      question TEXT NOT NULL,
+      options TEXT NOT NULL,
+      correct_index INTEGER NOT NULL CHECK (correct_index BETWEEN 0 AND 3),
+      category TEXT NOT NULL DEFAULT 'General',
+      reward_coins INTEGER,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS quiz_attempts (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      question_id TEXT NOT NULL REFERENCES quiz_questions(id) ON DELETE CASCADE,
+      selected_index INTEGER NOT NULL CHECK (selected_index BETWEEN 0 AND 3),
+      is_correct INTEGER NOT NULL,
+      reward_coins INTEGER NOT NULL DEFAULT 0,
+      day_key TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(user_id, question_id, day_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_mission_claims (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      day_key TEXT NOT NULL,
+      bonus_coins INTEGER NOT NULL CHECK (bonus_coins >= 0),
+      created_at TEXT NOT NULL,
+      UNIQUE(user_id, day_key)
     );
 
     CREATE TABLE IF NOT EXISTS withdrawal_requests (
@@ -253,16 +298,21 @@ function migrateExistingSqlite() {
   ensureColumn('app_settings', 'referrer_bonus_coins', 'referrer_bonus_coins INTEGER NOT NULL DEFAULT 50');
   ensureColumn('app_settings', 'referee_bonus_coins', 'referee_bonus_coins INTEGER NOT NULL DEFAULT 25');
   ensureColumn('app_settings', 'strict_device_binding', 'strict_device_binding INTEGER NOT NULL DEFAULT 1');
+  ensureColumn('app_settings', 'daily_scratch_limit', 'daily_scratch_limit INTEGER NOT NULL DEFAULT 3');
+  ensureColumn('app_settings', 'scratch_rewards', "scratch_rewards TEXT NOT NULL DEFAULT '[5,10,15,25,35,50]'");
+  ensureColumn('app_settings', 'daily_quiz_limit', 'daily_quiz_limit INTEGER NOT NULL DEFAULT 5');
+  ensureColumn('app_settings', 'quiz_reward_coins', 'quiz_reward_coins INTEGER NOT NULL DEFAULT 10');
+  ensureColumn('app_settings', 'daily_mission_bonus_coins', 'daily_mission_bonus_coins INTEGER NOT NULL DEFAULT 30');
 
   const txTable = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'coin_transactions'").get();
-  if (txTable?.sql && !txTable.sql.includes("'referral'")) {
+  if (txTable?.sql && (!txTable.sql.includes("'scratch'") || !txTable.sql.includes("'mission'"))) {
     withTransaction(() => {
       db.exec(`
         CREATE TABLE coin_transactions_migrated (
           id TEXT PRIMARY KEY,
           user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           tx_type TEXT NOT NULL CHECK (
-            tx_type IN ('video', 'article', 'spin', 'streak', 'referral', 'withdraw_lock', 'withdraw_paid', 'withdraw_refund', 'admin_adjust')
+            tx_type IN ('video', 'article', 'spin', 'streak', 'referral', 'scratch', 'quiz', 'mission', 'withdraw_lock', 'withdraw_paid', 'withdraw_refund', 'admin_adjust')
           ),
           coins INTEGER NOT NULL,
           description TEXT NOT NULL,
@@ -447,6 +497,27 @@ function seedInitialData() {
       now
     );
   }
+
+  const quizCount = db.prepare('SELECT COUNT(*) AS count FROM quiz_questions').get().count;
+  if (quizCount === 0) {
+    const insertQuiz = db.prepare(`
+      INSERT INTO quiz_questions (id, question, options, correct_index, category, reward_coins, is_active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+    `);
+    const starterQuizzes = [
+      ['To RECEIVE money on UPI from someone, which secret should you NEVER need to enter?', ['Your UPI PIN', 'Your Account Name', 'The Amount', 'The Sender Name'], 0, 'Digital Safety', null],
+      ['In India, which organization governs the Unified Payments Interface (UPI) network?', ['SEBI', 'NPCI', 'TRAI', 'IRDAI'], 1, 'Finance GK', null],
+      ['If 100 EarnFlow coins equal ₹1 INR, how many coins equal ₹50 INR?', ['500 coins', '2,500 coins', '5,000 coins', '10,000 coins'], 2, 'Platform Basics', 10],
+      ['Which habit best protects your online accounts from credential theft?', ['Reusing one password everywhere', 'Unique passwords + 2FA', 'Sharing OTP with support', 'Saving PIN in public notes'], 1, 'Online Safety', null],
+      ['What does HTTPS with a padlock icon in your browser address bar ensure?', ['Free unlimited data', 'Encrypted connection to the website', 'Higher phone battery life', 'Guaranteed investment profits'], 1, 'Tech Basics', null],
+      ['In personal budgeting, what does the classic 50-30-20 rule suggest allocating 20% toward?', ['Impulse shopping', 'Savings and investments', 'Food delivery', 'Monthly rent'], 1, 'Personal Finance', 15],
+      ['Which 12-character bank reference helps trace an IMPS/UPI bank transfer?', ['UTR / Reference Number', 'CVV Code', 'ATM PIN', 'IFSC Password'], 0, 'Finance GK', null],
+      ['Why are genuine reward platforms required never to pay users for clicking ads?', ['To comply with AdSense & anti-fraud policies', 'Because clicks cannot be counted', 'Because batteries drain faster', 'Because browsers block all links'], 0, 'Creator Tips', null]
+    ];
+    for (const [q, opts, ans, cat, reward] of starterQuizzes) {
+      insertQuiz.run(crypto.randomUUID(), q, JSON.stringify(opts), ans, cat, reward, now);
+    }
+  }
 }
 
 initSchema();
@@ -463,13 +534,27 @@ export function getSettings() {
   } catch {
     // keep default
   }
+  let scratchRewards = [5, 10, 15, 25, 35, 50];
+  try {
+    const parsed = JSON.parse(row.scratch_rewards || '[]');
+    if (Array.isArray(parsed) && parsed.length >= 1) {
+      scratchRewards = parsed.map((n) => Math.max(0, Math.floor(Number(n) || 0)));
+    }
+  } catch {
+    // keep default
+  }
   return {
     ...row,
     spin_segments: JSON.parse(row.spin_segments),
     streak_enabled: Boolean(row.streak_enabled ?? 1),
     streak_rewards: streakRewards,
     referral_enabled: Boolean(row.referral_enabled ?? 1),
-    strict_device_binding: Boolean(row.strict_device_binding ?? 1)
+    strict_device_binding: Boolean(row.strict_device_binding ?? 1),
+    daily_scratch_limit: Number(row.daily_scratch_limit ?? 3),
+    scratch_rewards: scratchRewards,
+    daily_quiz_limit: Number(row.daily_quiz_limit ?? 5),
+    quiz_reward_coins: Number(row.quiz_reward_coins ?? 10),
+    daily_mission_bonus_coins: Number(row.daily_mission_bonus_coins ?? 30)
   };
 }
 
