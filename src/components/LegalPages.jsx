@@ -22,7 +22,7 @@ export default function LegalPages({ page, siteName, coinsPerRupee, minWithdrawa
           Last updated: December 31, 2026
         </p>
         <p className="muted" style={{ lineHeight: 1.7 }}>
-          {siteName} respects your privacy. When you register or sign in (including via Google Sign-In and Supabase Authentication), we collect only the basic account details required to identify your profile (such as your name and email address), track verified content engagement, enforce one-account-per-device anti-fraud protection, and process manual withdrawal requests.
+          {siteName} respects your privacy. When you register or sign in (including via Google Sign-In or Email Authentication), we collect only the basic account details required to identify your profile (such as your name and email address), track verified content engagement, enforce one-account-per-device anti-fraud protection, and process manual withdrawal requests.
         </p>
         <h3 style={{ marginTop: 16 }}>Cookies, Local Storage &amp; Advertising (Google AdSense)</h3>
         <p className="muted" style={{ lineHeight: 1.7 }}>

@@ -32,7 +32,13 @@ export default function AuthView({ config, onSuccess }) {
       setPendingReferral(normalizedRef);
       setMode('register');
     }
-    if (params.get('owner') === '1' || window.location.hash === '#owner-admin') {
+    const path = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+    if (
+      path === 'admin' ||
+      path === 'owner' ||
+      params.get('owner') === '1' ||
+      window.location.hash === '#owner-admin'
+    ) {
       setOwnerOpen(true);
     }
   }, []);
@@ -73,9 +79,7 @@ export default function AuthView({ config, onSuccess }) {
       });
       if (oauthErr) throw oauthErr;
     } catch (err) {
-      setError(
-        `${err.message}. Tip: Enable Google provider in Supabase Dashboard → Authentication → Providers → Google, or use Email / Demo User below.`
-      );
+      setError(`${err?.message || 'Google sign-in failed.'} Please try again or use Email Sign In below.`);
       setLoading(false);
     }
   }
@@ -106,7 +110,7 @@ export default function AuthView({ config, onSuccess }) {
           });
           if (supaErr) throw supaErr;
           if (!supaData.session) {
-            setInfo('Account created in Supabase! Check your email inbox on this device to confirm, then sign in.');
+            setInfo('Account created! Check your email inbox on this device to verify your email, then sign in.');
             setLoading(false);
             return;
           }
@@ -188,7 +192,7 @@ export default function AuthView({ config, onSuccess }) {
               disabled={loading}
             >
               <Sparkles size={18} />
-              {config.supabaseEnabled ? 'Continue with Google (Supabase Auth)' : 'Continue with Google (Local Preview)'}
+              Continue with Google
             </button>
 
             {config.demoAuthEnabled && (
@@ -288,6 +292,9 @@ export default function AuthView({ config, onSuccess }) {
                 onClick={() => {
                   setOwnerOpen(false);
                   setError('');
+                  if (window.location.pathname !== '/' || window.location.search.includes('owner=') || window.location.hash === '#owner-admin') {
+                    window.history?.replaceState?.({}, '', '/');
+                  }
                 }}
               >
                 Back to User Login
@@ -337,7 +344,7 @@ export default function AuthView({ config, onSuccess }) {
         <div
           style={{
             display: 'flex',
-            justifyContent: 'space-between',
+            justifyContent: 'center',
             alignItems: 'center',
             gap: 8,
             flexWrap: 'wrap',
@@ -351,25 +358,6 @@ export default function AuthView({ config, onSuccess }) {
             <ShieldCheck size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />
             1-Device Lock &amp; Anti-Clone Active
           </span>
-          {!ownerOpen && (
-            <button
-              type="button"
-              onClick={() => {
-                setOwnerOpen(true);
-                setError('');
-              }}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: '#94a3b8',
-                cursor: 'pointer',
-                padding: 0,
-                textDecoration: 'underline'
-              }}
-            >
-              Owner Admin Access
-            </button>
-          )}
         </div>
       </div>
     </div>
