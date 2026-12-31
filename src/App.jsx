@@ -30,6 +30,20 @@ import WalletView from './components/WalletView.jsx';
 import AdminView from './components/AdminView.jsx';
 import LegalPages from './components/LegalPages.jsx';
 
+const LEGAL_PAGES = [
+  { id: 'about', label: 'About Us' },
+  { id: 'privacy', label: 'Privacy Policy' },
+  { id: 'terms', label: 'Terms & Conditions' },
+  { id: 'contact', label: 'Contact Us' }
+];
+const LEGAL_PAGE_IDS = new Set(LEGAL_PAGES.map((p) => p.id));
+
+function getPathLegalPage() {
+  if (typeof window === 'undefined') return '';
+  const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+  return LEGAL_PAGE_IDS.has(seg) ? seg : '';
+}
+
 export default function App() {
   const [config, setConfig] = useState({
     siteName: 'EarnFlow',
@@ -44,11 +58,30 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [adminVerified, setAdminVerified] = useState(false);
   const [overview, setOverview] = useState(null);
-  const [view, setView] = useState('dashboard');
+  const [view, setView] = useState(() => getPathLegalPage() || 'dashboard');
   const [adminTab, setAdminTab] = useState('withdrawals');
   const [booting, setBooting] = useState(true);
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
+
+  function navigateView(nextView) {
+    setView(nextView);
+    if (typeof window !== 'undefined' && window.history?.pushState) {
+      const targetPath = LEGAL_PAGE_IDS.has(nextView) ? `/${nextView}` : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', `${targetPath}${window.location.search}`);
+      }
+    }
+  }
+
+  useEffect(() => {
+    function onPopState() {
+      const legal = getPathLegalPage();
+      setView(legal || 'dashboard');
+    }
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   function notify(message, isError = false) {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -163,28 +196,52 @@ export default function App() {
   }
 
   if (!user || !overview) {
+    const showingStandaloneLegal = LEGAL_PAGE_IDS.has(view);
     return (
       <div>
-        <AuthView config={config} onSuccess={handleSignedIn} />
-        <div className="footer" style={{ maxWidth: 960, margin: '0 auto' }}>
-          <span>© {new Date().getFullYear()} {config.siteName}</span>
-          <div className="footer-links">
-            <button onClick={() => setView('about')}>About</button>
-            <button onClick={() => setView('privacy')}>Privacy Policy</button>
-            <button onClick={() => setView('terms')}>Terms</button>
-            <button onClick={() => setView('contact')}>Contact</button>
-          </div>
-        </div>
-        {['about', 'privacy', 'terms', 'contact'].includes(view) && (
-          <div style={{ maxWidth: 720, margin: '0 auto 36px', padding: '0 16px' }}>
+        {showingStandaloneLegal ? (
+          <div style={{ maxWidth: 760, margin: '36px auto 24px', padding: '0 16px' }}>
+            <div style={{ marginBottom: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+              <strong style={{ fontSize: '1.1rem' }}>{config.siteName}</strong>
+              <a
+                href="/"
+                className="btn btn-secondary"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateView('dashboard');
+                }}
+              >
+                ← Back to {config.siteName}
+              </a>
+            </div>
             <LegalPages
               page={view}
               siteName={config.siteName}
               coinsPerRupee={config.coinsPerRupee}
               minWithdrawalInr={config.minWithdrawalInr}
+              supportEmail={config.supportEmail}
             />
           </div>
+        ) : (
+          <AuthView config={config} onSuccess={handleSignedIn} />
         )}
+        <div className="footer" style={{ maxWidth: 960, margin: '0 auto' }}>
+          <span>© {new Date().getFullYear()} {config.siteName}</span>
+          <div className="footer-links">
+            {LEGAL_PAGES.map((item) => (
+              <a
+                key={item.id}
+                href={`/${item.id}`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateView(item.id);
+                }}
+              >
+                {item.label}
+              </a>
+            ))}
+          </div>
+        </div>
         {toast && (
           <div className={`toast ${toast.isError ? 'error' : ''}`}>
             {toast.message}
@@ -215,9 +272,9 @@ export default function App() {
   function handleNavSelect(id) {
     if (isAdmin) {
       setAdminTab(id);
-      setView('admin');
+      navigateView('admin');
     } else {
-      setView(id);
+      navigateView(id);
     }
   }
 
@@ -370,12 +427,13 @@ export default function App() {
                   notify={notify}
                 />
               )}
-              {['about', 'privacy', 'terms', 'contact'].includes(view) && (
+              {LEGAL_PAGE_IDS.has(view) && (
                 <LegalPages
                   page={view}
                   siteName={config.siteName}
                   coinsPerRupee={config.coinsPerRupee}
                   minWithdrawalInr={config.minWithdrawalInr}
+                  supportEmail={config.supportEmail}
                 />
               )}
             </>
@@ -388,10 +446,18 @@ export default function App() {
           </span>
           {!isAdmin && (
             <div className="footer-links">
-              <button onClick={() => setView('about')}>About Us</button>
-              <button onClick={() => setView('privacy')}>Privacy Policy</button>
-              <button onClick={() => setView('terms')}>Terms &amp; Conditions</button>
-              <button onClick={() => setView('contact')}>Contact Us</button>
+              {LEGAL_PAGES.map((item) => (
+                <a
+                  key={item.id}
+                  href={`/${item.id}`}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateView(item.id);
+                  }}
+                >
+                  {item.label}
+                </a>
+              ))}
             </div>
           )}
         </footer>

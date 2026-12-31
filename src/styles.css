@@ -736,14 +736,17 @@ th {
   gap: 14px;
 }
 
+.footer-links a,
 .footer-links button {
   background: none;
   border: none;
   color: var(--text-muted);
   cursor: pointer;
   padding: 0;
+  text-decoration: none;
 }
 
+.footer-links a:hover,
 .footer-links button:hover {
   color: var(--text);
 }
