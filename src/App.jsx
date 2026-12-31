@@ -3,14 +3,16 @@ import {
   Banknote,
   BookOpen,
   Coins,
+  Download,
   FileText,
   Film,
+  HelpCircle,
   Home,
   LogOut,
   Play,
-  RotateCw,
   Shield,
   Sliders,
+  Sparkles,
   Users,
   Wallet
 } from 'lucide-react';
@@ -23,7 +25,9 @@ import {
   setStoredToken
 } from './api.js';
 import AuthView from './components/AuthView.jsx';
-import { ArticleEarnView, SpinWheelView, VideoEarnView } from './components/EarnModules.jsx';
+import { ArticleEarnView, VideoEarnView } from './components/EarnModules.jsx';
+import PlayHub from './components/PlayHub.jsx';
+import { CommunityTrustSection, DailyMissionCard } from './components/CommunityHub.jsx';
 import StreakWidget from './components/StreakWidget.jsx';
 import ReferralCard from './components/ReferralCard.jsx';
 import WalletView from './components/WalletView.jsx';
@@ -59,6 +63,8 @@ export default function App() {
   const [adminVerified, setAdminVerified] = useState(false);
   const [overview, setOverview] = useState(null);
   const [view, setView] = useState(() => getPathLegalPage() || 'dashboard');
+  const [playTab, setPlayTab] = useState('spin');
+  const [installPromptEvent, setInstallPromptEvent] = useState(null);
   const [adminTab, setAdminTab] = useState('withdrawals');
   const [booting, setBooting] = useState(true);
   const [toast, setToast] = useState(null);
@@ -79,9 +85,34 @@ export default function App() {
       const legal = getPathLegalPage();
       setView(legal || 'dashboard');
     }
+    function onBeforeInstallPrompt(e) {
+      e.preventDefault();
+      setInstallPromptEvent(e);
+    }
+    function onAppInstalled() {
+      setInstallPromptEvent(null);
+    }
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
   }, []);
+
+  async function handleInstallApp() {
+    if (!installPromptEvent) return;
+    try {
+      await installPromptEvent.prompt();
+      await installPromptEvent.userChoice;
+    } catch {
+      // ignore dismissed prompt
+    } finally {
+      setInstallPromptEvent(null);
+    }
+  }
 
   function notify(message, isError = false) {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -257,13 +288,14 @@ export default function App() {
     { id: 'settings', label: 'Rules & Limits', icon: Sliders },
     { id: 'videos', label: 'Manage Videos', icon: Film },
     { id: 'articles', label: 'Manage Articles', icon: FileText },
+    { id: 'quizzes', label: 'Manage Quizzes', icon: HelpCircle },
     { id: 'users', label: 'Users & Audit', icon: Users }
   ];
   const userNavItems = [
     { id: 'dashboard', label: 'Home', icon: Home },
     { id: 'videos', label: 'Videos', icon: Play },
     { id: 'articles', label: 'Articles', icon: BookOpen },
-    { id: 'spin', label: 'Spin', icon: RotateCw },
+    { id: 'play', label: 'Play', icon: Sparkles },
     { id: 'wallet', label: 'Wallet', icon: Wallet }
   ];
   const navItems = isAdmin ? adminNavItems : userNavItems;
@@ -326,6 +358,16 @@ export default function App() {
             </span>
           </div>
           <div className="topbar-actions">
+            {installPromptEvent && !isAdmin && (
+              <button
+                type="button"
+                className="btn btn-primary topbar-install"
+                onClick={handleInstallApp}
+              >
+                <Download size={15} />
+                <span>Install App</span>
+              </button>
+            )}
             {isAdmin ? (
               <span className="badge" style={{ padding: '7px 14px', fontSize: '0.85rem' }}>
                 <Shield size={15} /> OWNER ADMIN
@@ -380,15 +422,27 @@ export default function App() {
                       </span>
                     </div>
                     <div className="card">
-                      <div className="muted">Daily Spin Quota</div>
+                      <div className="muted">Spin &amp; Scratch Left</div>
                       <div className="stat-value">
-                        {Math.max(0, overview.settings.daily_spin_limit - overview.progress.spinsToday)} left
+                        {Math.max(0, overview.settings.daily_spin_limit - overview.progress.spinsToday) +
+                          Math.max(0, (overview.settings.daily_scratch_limit ?? 3) - (overview.progress.scratchesToday || 0))}{' '}
+                        left
                       </div>
                       <span className="badge amber">
-                        Used {overview.progress.spinsToday}/{overview.settings.daily_spin_limit} today
+                        Spin {overview.progress.spinsToday}/{overview.settings.daily_spin_limit} • Scratch {overview.progress.scratchesToday || 0}/{overview.settings.daily_scratch_limit ?? 3}
                       </span>
                     </div>
                   </div>
+
+                  <DailyMissionCard
+                    overview={overview}
+                    onClaimed={refreshOverview}
+                    onNavigatePlay={(tabName) => {
+                      setPlayTab(tabName);
+                      navigateView('play');
+                    }}
+                    notify={notify}
+                  />
 
                   <div className="grid-3">
                     <div className="card">
@@ -399,28 +453,43 @@ export default function App() {
                       </button>
                     </div>
                     <div className="card">
-                      <h3>Read Articles</h3>
-                      <p className="muted">Earn +{overview.settings.article_reward_coins} coins per original guide read.</p>
-                      <button className="btn btn-primary" onClick={() => setView('articles')}>
-                        <BookOpen size={16} /> Open Articles
+                      <h3>Scratch &amp; Spin</h3>
+                      <p className="muted">Rub lucky foil scratch cards or spin the wheel for instant coin prizes.</p>
+                      <button
+                        className="btn btn-primary"
+                        onClick={() => {
+                          setPlayTab('scratch');
+                          setView('play');
+                        }}
+                      >
+                        <Sparkles size={16} /> Open Scratch Card
                       </button>
                     </div>
                     <div className="card">
-                      <h3>Spin &amp; Win</h3>
-                      <p className="muted">Try your daily spin wheel for bonus coins up to {Math.max(...overview.settings.spin_segments)} coins.</p>
-                      <button className="btn btn-primary" onClick={() => setView('spin')}>
-                        <RotateCw size={16} /> Open Spin Wheel
+                      <h3>Daily Quiz</h3>
+                      <p className="muted">Answer GK, safety &amp; finance questions for +{overview.settings.quiz_reward_coins ?? 10} coins each.</p>
+                      <button
+                        className="btn btn-primary"
+                        onClick={() => {
+                          setPlayTab('quiz');
+                          setView('play');
+                        }}
+                      >
+                        <HelpCircle size={16} /> Play Daily Quiz
                       </button>
                     </div>
                   </div>
 
+                  <CommunityTrustSection community={overview.community} />
                   <ReferralCard referral={overview.referral} onApplied={refreshOverview} notify={notify} />
                 </div>
               )}
 
               {view === 'videos' && <VideoEarnView overview={overview} onRefresh={refreshOverview} notify={notify} />}
               {view === 'articles' && <ArticleEarnView overview={overview} onRefresh={refreshOverview} notify={notify} />}
-              {view === 'spin' && <SpinWheelView overview={overview} onRefresh={refreshOverview} notify={notify} />}
+              {(view === 'play' || view === 'spin') && (
+                <PlayHub initialTab={view === 'spin' ? 'spin' : playTab} overview={overview} onRefresh={refreshOverview} notify={notify} />
+              )}
               {view === 'wallet' && (
                 <WalletView
                   onBalanceChange={(w) => setUser((prev) => ({ ...prev, ...w }))}
